@@ -1,5 +1,7 @@
 # okf-grid
 
+English | [简体中文](README.zh-CN.md)
+
 `okf-grid` is a standalone, SQLite-backed engine and MCP server for the
 **Open Knowledge Format (OKF) v0.3**. It keeps a vault of structured knowledge
 pages, a read-only corpus of raw source documents, and a rebuildable search
