@@ -49,8 +49,16 @@ uv run okf-grid --help
 **Intel Macs.** Native `onnxruntime` wheels are not published for macOS on
 x86_64, so vector/embedding support is optional. `okf-grid` detects this and
 falls back to a pure FTS5 keyword index automatically; set
-`raw_index_mode: fts_only` (or `embedding_enabled: false`) in `.okf-grid.yaml`
-to make the fallback explicit. Every core feature works without embeddings.
+`embedding_enabled: false` in `.okf-grid.yaml` (and optionally configure
+per-subdirectory `raw_index_mode` mappings) to make the fallback explicit:
+
+```yaml
+embedding_enabled: false
+raw_index_mode:
+  cold-books: fts_only
+```
+
+Every core feature works without embeddings.
 
 ## Quickstart (CLI)
 
@@ -61,7 +69,7 @@ okf-grid init my-vault
 # 2. Add pages to wiki/ and raw sources to raw/, then build the index
 okf-grid reindex --kb my-vault
 
-# 3. Lint for OKF conformance, or check the declared schema contract
+# 3. Lint for OKF conformance, or check for upstream OKF spec/tag drift
 okf-grid lint --kb my-vault
 okf-grid spec-check --kb my-vault
 
@@ -69,7 +77,7 @@ okf-grid spec-check --kb my-vault
 okf-grid sign "wiki/shared-lore/figures/lin-su.md" --kb my-vault
 
 # 5. Migrate an existing bundle to a target OKF version
-okf-grid migrate 0.3 --kb my-vault
+okf-grid migrate --to 0.3 --kb my-vault
 ```
 
 Other commands:
@@ -103,7 +111,7 @@ The server exposes **8 tools**:
 | Tool | Purpose |
 | --- | --- |
 | `wiki_search` | Hybrid (or FTS-only) search over wiki pages |
-| `wiki_query_cards` | Return compact result cards for matches |
+| `wiki_query_cards` | Query cards using a structured filter DSL over card columns and `attrs.<key>` |
 | `wiki_get_page` | Read a single page with frontmatter and body |
 | `wiki_search_raw` | Search the read-only raw corpus |
 | `wiki_raw_coverage` | Report raw-source coverage across projects |
@@ -135,12 +143,14 @@ Obsidian settings.
 ## Demo bundle
 
 A fully fictional, desensitized example lives in
-[`examples/demo-bundle/`](examples/demo-bundle). It passes the upstream
-`validate.py --strict`:
+[`examples/demo-bundle/`](examples/demo-bundle). Lint it strictly with:
 
 ```bash
-python /tmp/okf_validate.py --strict examples/demo-bundle/wiki
+okf-grid lint --strict --kb examples/demo-bundle
 ```
+
+It also passes the upstream OKF validator (`validate.py --strict examples/demo-bundle/wiki`)
+from the official Open Knowledge Format repository.
 
 ## License
 

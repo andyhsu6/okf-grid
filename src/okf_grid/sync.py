@@ -295,6 +295,13 @@ class SyncScheduler:
             ),
         )
 
+    def _is_pages_vec_stale(self, conn: sqlite3.Connection) -> bool:
+        return (
+            self.embeddings.enabled
+            and self.store.vector_backend.enabled
+            and self.store.get_meta(conn, "pages_vec_stale") == "1"
+        )
+
     def ensure_synced(self, force: bool = False) -> SyncReport:
         """Bring the index up to date, honouring the TTL/dirty fast path unless forced."""
 
@@ -310,9 +317,11 @@ class SyncScheduler:
             conn = self.store.connect()
             try:
                 self._hydrate_tokenizer_if_needed(conn)
+                pages_vec_stale = self._is_pages_vec_stale(conn)
             finally:
                 conn.close()
-            return SyncReport()
+            if not pages_vec_stale:
+                return SyncReport()
 
         adapter, _declared, version_warn = read_bundle_adapter(self.config.wiki_dir)
         if version_warn:
@@ -342,29 +351,49 @@ class SyncScheduler:
 
         snapshot_conn = self.store.connect()
         try:
+            pages_vec_stale = self._is_pages_vec_stale(snapshot_conn)
             db_pages: dict[str, tuple[int, int]] = {
                 str(row[0]): (int(row[1]), int(row[2]))
                 for row in snapshot_conn.execute(
                     "SELECT rel_path, mtime_ns, size_bytes FROM pages"
                 )
             }
-            db_errors: dict[str, int] = {
-                str(row[0]): int(row[1])
+            db_errors: dict[str, tuple[int, str]] = {
+                str(row[0]): (int(row[1]), str(row[2]))
                 for row in snapshot_conn.execute(
-                    "SELECT rel_path, mtime_ns FROM sync_errors"
+                    "SELECT rel_path, mtime_ns, error_kind FROM sync_errors"
                 )
             }
         finally:
             snapshot_conn.close()
 
-        candidates: list[str] = []
+        missing_paths = (set(db_pages) | set(db_errors)) - set(disk_files)
+        normal_candidates: list[str] = []
+        changed_non_error_files: list[str] = []
+        relational_error_candidates: list[str] = []
+
         for rel_posix, (_path, mtime_ns, size_bytes) in disk_files.items():
-            if rel_posix not in db_pages:
-                if not force and db_errors.get(rel_posix) == mtime_ns:
-                    continue
-                candidates.append(rel_posix)
-            elif db_pages[rel_posix] != (mtime_ns, size_bytes):
-                candidates.append(rel_posix)
+            if rel_posix in db_pages:
+                if db_pages[rel_posix] != (mtime_ns, size_bytes):
+                    normal_candidates.append(rel_posix)
+                    changed_non_error_files.append(rel_posix)
+                elif pages_vec_stale:
+                    normal_candidates.append(rel_posix)
+            elif rel_posix in db_errors:
+                err_mtime, err_kind = db_errors[rel_posix]
+                if err_mtime != mtime_ns:
+                    normal_candidates.append(rel_posix)
+                    changed_non_error_files.append(rel_posix)
+                elif force or err_kind != "yaml_error":
+                    relational_error_candidates.append(rel_posix)
+            else:
+                normal_candidates.append(rel_posix)
+                changed_non_error_files.append(rel_posix)
+
+        has_other_activity = bool(missing_paths or changed_non_error_files)
+        candidates = list(normal_candidates)
+        if force or has_other_activity:
+            candidates.extend(relational_error_candidates)
 
         prepared_list: list[_Prepared] = []
         untyped_skips: set[str] = set()
@@ -395,6 +424,7 @@ class SyncScheduler:
         with self.lock:
             if (
                 not force
+                and not pages_vec_stale
                 and dirty_before is None
                 and self._dirty_snapshot() is None
                 and (time.monotonic() - self._last_sync_monotonic)
@@ -478,6 +508,7 @@ class SyncScheduler:
                             err_kind = "duplicate_id"
                         else:
                             err_kind = "integrity_error"
+                        self.store.delete_page_by_rel_path(conn, rel_path)
                         self.store.record_sync_error(
                             conn,
                             rel_path,
@@ -489,6 +520,8 @@ class SyncScheduler:
 
                 if report.indexed > 0 or report.deleted > 0:
                     self.store.increment_aliases_version(conn)
+                if pages_vec_stale:
+                    self.store.set_meta(conn, "pages_vec_stale", "0")
                 self.store.set_meta(conn, "last_sync_ts", str(time.time()))
                 conn.commit()
                 self._hydrate_tokenizer_if_needed(conn)

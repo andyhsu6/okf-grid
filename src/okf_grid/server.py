@@ -97,6 +97,10 @@ def create_mcp_server(
         status: str | None = None,
         top_k: int = 10,
     ) -> dict[str, Any]:
+        """Hybrid search (exact-alias pin + FTS5 + vector RRF) over wiki pages.
+
+        Optionally scope by project (including shared projects), card_type, or status.
+        """
         return runtime.searcher.search_wiki(
             query,
             project=project,
@@ -114,6 +118,11 @@ def create_mcp_server(
         limit: int = 20,
         offset: int = 0,
     ) -> dict[str, Any]:
+        """Query structured wiki cards with filter DSL, projection, sorting, and pagination.
+
+        Supports operators {=, !=, <, <=, >, >=, in, contains, is_null, not_null}
+        over reserved card columns and attrs.<key> fields.
+        """
         runtime.sync.ensure_synced()
         with closing(runtime.store.connect()) as conn:
             return runtime.store.query_cards(
@@ -132,6 +141,10 @@ def create_mcp_server(
         rel_path: str | None = None,
         follow_superseded: bool = True,
     ) -> dict[str, Any]:
+        """Fetch a single wiki page by page_id or rel_path, with links and SHA-256.
+
+        When follow_superseded is True, follows deprecated superseded_by chains (max 5 hops).
+        """
         return runtime.searcher.get_page(
             page_id=page_id,
             rel_path=rel_path,
@@ -145,6 +158,10 @@ def create_mcp_server(
         path_prefix: str | None = None,
         top_k: int = 5,
     ) -> dict[str, Any]:
+        """Search line-bounded chunks from the read-only raw/ source corpus (FTS5 + vector RRF).
+
+        Optionally filter by project or relative path_prefix; unlike wiki_search, searches raw source files rather than synthesized wiki cards.
+        """
         return runtime.raw_indexer.search_raw(
             query,
             project=project,
@@ -154,6 +171,7 @@ def create_mcp_server(
 
     @server.tool()
     def wiki_raw_coverage() -> dict[str, Any]:
+        """Report raw/ source citation coverage across indexed projects and uncited files."""
         runtime.sync.ensure_synced()
         return runtime.raw_indexer.coverage()
 
@@ -180,6 +198,10 @@ def create_mcp_server(
         verified: list[dict[str, Any]] | None = None,
         force: bool = False,
     ) -> dict[str, Any]:
+        """Create or update a wiki card through schema, alias, and source gates.
+
+        Updates to existing pages require expected_sha256 for optimistic concurrency control.
+        """
         request = UpsertRequest(
             rel_path=rel_path,
             mode=mode,
@@ -206,6 +228,10 @@ def create_mcp_server(
 
     @server.tool()
     def wiki_lint(run_external: bool = False) -> dict[str, Any]:
+        """Lint the vault for OKF conformance and index integrity issues.
+
+        Set run_external=True to also run the configured external_validator_cmd hook.
+        """
         return runtime.linter.run(run_external=run_external, fix=False)
 
     @server.tool()
@@ -214,6 +240,10 @@ def create_mcp_server(
         full: bool = False,
         max_files: int | None = None,
     ) -> dict[str, Any]:
+        """Rebuild or incrementally update search index tables for the given scope.
+
+        Supports scope in {"wiki", "raw_fts", "raw_vec", "all"}; set full=True to wipe and rebuild.
+        """
         if scope == "wiki":
             report = (
                 runtime.sync.rebuild_all()
@@ -252,12 +282,14 @@ def create_mcp_server(
 
     @server.resource("schema://list", mime_type="application/json")
     def schema_list_resource() -> str:
+        """List all available canonical and domain JSON schema URIs in this vault."""
         return json.dumps(
             runtime.registry.get_resource("schema://list"), ensure_ascii=False
         )
 
     @server.resource("schema://canonical/{type_name}", mime_type="application/json")
     def schema_canonical_resource(type_name: str) -> str:
+        """Return the resolved canonical JSON Schema for a card type."""
         return json.dumps(
             runtime.registry.get_resource(f"schema://canonical/{type_name}"),
             ensure_ascii=False,
@@ -267,6 +299,7 @@ def create_mcp_server(
         "schema://domain/{project}/{type_name}", mime_type="application/json"
     )
     def schema_domain_resource(project: str, type_name: str) -> str:
+        """Return the domain JSON Schema for a project and card type, merged with canonical."""
         return json.dumps(
             runtime.registry.get_resource(
                 f"schema://domain/{project}/{type_name}"

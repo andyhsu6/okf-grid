@@ -84,6 +84,34 @@ def test_mcp_server_exposes_exact_8_tools_and_json_schema_resources(tmp_path: Pa
     assert domain.get("title") == "DemoUnit"
 
 
+def test_mcp_server_tools_and_resources_have_non_empty_descriptions(
+    tmp_path: Path,
+) -> None:
+    vault = _make_vault(tmp_path)
+    server = create_mcp_server(vault)
+
+    tools = asyncio.run(server.list_tools())
+    assert len(tools) == len(_EXPECTED_TOOLS)
+    for tool in tools:
+        assert isinstance(tool.description, str) and tool.description.strip(), (
+            f"tool {tool.name!r} has empty description"
+        )
+
+    resources = asyncio.run(server.list_resources())
+    assert len(resources) >= 1
+    for resource in resources:
+        assert isinstance(resource.description, str) and resource.description.strip(), (
+            f"resource {resource.uri!r} has empty description"
+        )
+
+    templates = asyncio.run(server.list_resource_templates())
+    assert len(templates) == 2
+    for template in templates:
+        assert isinstance(template.description, str) and template.description.strip(), (
+            f"resource template {template.uri_template!r} has empty description"
+        )
+
+
 def test_mcp_end_to_end_upsert_search_query_coverage_and_reindex_scopes(
     tmp_path: Path,
 ) -> None:

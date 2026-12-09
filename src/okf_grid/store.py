@@ -221,6 +221,7 @@ class IndexStore:
                 self.vector_backend.rebuild_for_dim(conn, embedding_dim)
                 conn.execute("UPDATE raw_files SET vec_indexed = 0")
                 self.set_meta(conn, "vec_stale", "0")
+                self.set_meta(conn, "pages_vec_stale", "1")
             else:
                 self.vector_backend.ensure_tables(conn)
 

@@ -501,3 +501,111 @@ def test_get_page_follows_superseded_by_with_cycle_and_hop_guard(tmp_path: Path)
     assert missing["found"] is False
     assert "error" in missing
     assert searcher.get_page(rel_path="proj/nope.md")["found"] is False
+
+
+def test_sync_repopulates_pages_vec_after_vec0_rebuild(tmp_path: Path) -> None:
+    config = load_vault_config(tmp_path)
+    config.sync_ttl_sec = 60.0
+    config.wiki_dir.mkdir(parents=True, exist_ok=True)
+    embeddings = _FixedEmbeddings()
+    store = IndexStore(tmp_path / "index.db", vector_dim=embeddings.dim)
+    store.init_schema(embeddings.model_id, embeddings.dim, embeddings.model_sha256)
+    lock = VaultLock(config.lock_path)
+    registry = SchemaRegistry(config.schemas_dir, config.strict_schema)
+    tokenizer = ThreadSafeTokenizer()
+    scheduler = SyncScheduler(config, store, lock, registry, tokenizer, embeddings)
+    searcher = HybridSearcher(config, store, scheduler, tokenizer, embeddings)
+
+    _write(
+        config.wiki_dir,
+        "proj/card.md",
+        "---\ntype: concept\ntitle: Vector Card\n---\n# Vector Card\n\nAlpha target.\n",
+    )
+    first = scheduler.ensure_synced(force=False)
+    assert first.indexed == 1
+
+    res_before = searcher.search_wiki("completely unrelated query")
+    assert res_before["total"] == 1
+    assert "vector" in res_before["items"][0]["match_sources"]
+
+    # Model/hash change triggers vec0 rebuild -> pages_vec is empty and marked stale.
+    rebuilt = store.init_schema(embeddings.model_id, embeddings.dim, "new-model-sha")
+    assert rebuilt is True
+
+    conn = store.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM pages_vec").fetchone()[0] == 0
+        assert store.get_meta(conn, "pages_vec_stale") == "1"
+    finally:
+        conn.close()
+
+    # Even with force=False and active TTL, ensure_synced repopulates pages_vec.
+    second = scheduler.ensure_synced(force=False)
+    assert second.indexed == 1
+
+    conn = store.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM pages_vec").fetchone()[0] == 1
+        assert store.get_meta(conn, "pages_vec_stale") == "0"
+    finally:
+        conn.close()
+
+    res_after = searcher.search_wiki("completely unrelated query")
+    assert res_after["total"] == 1
+    assert "vector" in res_after["items"][0]["match_sources"]
+
+
+def test_sync_integrity_error_removes_stale_page_and_heals_after_other_file_deleted(
+    tmp_path: Path,
+) -> None:
+    config, store, scheduler = _sync_env(tmp_path, ttl=60.0)
+    wiki = config.wiki_dir
+
+    _write(wiki, "a.md", "---\ntype: concept\nx-kb-id: shared-1\ntitle: Alpha\n---\n# Alpha\n")
+    _write(wiki, "b.md", "---\ntype: concept\nx-kb-id: unique-2\ntitle: Beta\n---\n# Beta\n")
+    initial = scheduler.ensure_synced(force=False)
+    assert initial.indexed == 2
+    assert initial.errors == 0
+
+    # Edit b.md to collide with a.md's x-kb-id.
+    _write(wiki, "b.md", "---\ntype: concept\nx-kb-id: shared-1\ntitle: Beta Collide\n---\n# Beta\n")
+    stat_b = (wiki / "b.md").stat()
+    os.utime(wiki / "b.md", ns=(stat_b.st_atime_ns, stat_b.st_mtime_ns + 1_000_000_000))
+    scheduler.invalidate_ttl()
+
+    collision = scheduler.ensure_synced(force=False)
+    assert collision.errors == 1
+
+    conn = store.connect()
+    try:
+        page_paths = {str(row[0]) for row in conn.execute("SELECT rel_path FROM pages")}
+        errors = {
+            str(row["rel_path"]): str(row["error_kind"])
+            for row in conn.execute("SELECT rel_path, error_kind FROM sync_errors")
+        }
+    finally:
+        conn.close()
+
+    assert page_paths == {"a.md"}
+    assert errors == {"b.md": "duplicate_id"}
+
+    # Delete a.md without touching b.md's mtime; next non-forced sync heals b.md.
+    (wiki / "a.md").unlink()
+    scheduler.invalidate_ttl()
+    healed = scheduler.ensure_synced(force=False)
+    assert healed.deleted == 1
+    assert healed.indexed == 1
+    assert healed.errors == 0
+
+    conn = store.connect()
+    try:
+        page_rows = {
+            str(row["rel_path"]): str(row["id"])
+            for row in conn.execute("SELECT rel_path, id FROM pages")
+        }
+        error_rows = conn.execute("SELECT rel_path FROM sync_errors").fetchall()
+    finally:
+        conn.close()
+
+    assert page_rows == {"b.md": "shared-1"}
+    assert error_rows == []
