@@ -1,0 +1,24 @@
+# Local planning, specs & agent scratchpads (never committed or pushed per AGENTS.md)
+docs/
+.agent-work/
+.index/
+
+# Python / uv / pytest / mypy / ruff
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+coverage/
+
+# macOS / Editor
+.DS_Store
+.idea/
+.vscode/
