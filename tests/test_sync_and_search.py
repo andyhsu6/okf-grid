@@ -1,0 +1,503 @@
+"""Full sync + hybrid search integration tests: TTL/dirty sentinels, isolation, RRF, supersede."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from okf_grid.config import load_vault_config
+from okf_grid.embeddings import NullEmbeddingAdapter
+from okf_grid.lock import VaultLock
+from okf_grid.schema_registry import SchemaRegistry
+from okf_grid.search import HybridSearcher
+from okf_grid.store import IndexStore, PageRecord
+from okf_grid.sync import SyncReport, SyncScheduler
+from okf_grid.tokenizer import ThreadSafeTokenizer
+
+
+def _write(wiki: Path, rel_path: str, text: str) -> None:
+    path = wiki / rel_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _sync_env(tmp_path: Path, ttl: float = 0.0) -> tuple[Any, IndexStore, SyncScheduler]:
+    config = load_vault_config(tmp_path)
+    config.sync_ttl_sec = ttl
+    config.wiki_dir.mkdir(parents=True, exist_ok=True)
+    store = IndexStore(tmp_path / "index.db", enable_vectors=False)
+    store.init_schema("null", 0, "")
+    lock = VaultLock(config.lock_path)
+    registry = SchemaRegistry(config.schemas_dir, config.strict_schema)
+    tokenizer = ThreadSafeTokenizer()
+    scheduler = SyncScheduler(
+        config, store, lock, registry, tokenizer, NullEmbeddingAdapter()
+    )
+    return config, store, scheduler
+
+
+def test_sync_skips_reserved_dotfiles_untyped_drafts_and_consumes_okf_scalars(
+    tmp_path: Path,
+) -> None:
+    config, store, scheduler = _sync_env(tmp_path)
+    wiki = config.wiki_dir
+
+    _write(wiki, "index.md", '---\ntype: concept\nokf_version: "0.9"\n---\n# Index\n')
+    _write(wiki, "log.md", "---\ntype: concept\n---\n# Log\n")
+    _write(wiki, ".hidden/x.md", "---\ntype: concept\n---\n# Hidden\n")
+    _write(wiki, "draft.md", "---\ntitle: Draft\n---\n# Draft without type\n")
+    _write(
+        wiki,
+        "ranged.md",
+        "---\n"
+        "type: concept\n"
+        "tags: ranged\n"
+        "verified:\n"
+        '  by: "human:alice"\n'
+        '  at: "2026-01-01T00:00:00Z"\n'
+        "sources:\n"
+        '  resource: "raw://notes"\n'
+        "---\n"
+        "# Ranged\n",
+    )
+
+    report = scheduler.ensure_synced(force=True)
+
+    assert any("0.9" in warning for warning in report.warnings)
+
+    conn = store.connect()
+    try:
+        rows = {str(row["rel_path"]): dict(row) for row in conn.execute("SELECT * FROM pages")}
+    finally:
+        conn.close()
+
+    assert set(rows) == {"ranged.md"}
+    assert rows["ranged.md"]["trust_tier"] == "human-reviewed"
+    assert json.loads(rows["ranged.md"]["tags_json"]) == ["ranged"]
+
+
+def test_sync_isolates_broken_yaml_duplicate_id_and_duplicate_alias(tmp_path: Path) -> None:
+    config, store, scheduler = _sync_env(tmp_path)
+    wiki = config.wiki_dir
+
+    _write(wiki, "good.md", "---\ntype: concept\ntitle: Good\n---\n# Good\n")
+    _write(wiki, "broken.md", "---\ntype: concept\ntitle: [unterminated\n---\n# Broken\n")
+    _write(wiki, "dup_a.md", "---\ntype: concept\nx-kb-id: same-id\n---\n# A\n")
+    _write(wiki, "dup_b.md", "---\ntype: concept\nx-kb-id: same-id\n---\n# B\n")
+    _write(wiki, "alias_a.md", "---\ntype: concept\nx-kb-aliases: [shared]\n---\n# AA\n")
+    _write(wiki, "alias_b.md", "---\ntype: concept\nx-kb-aliases: [shared]\n---\n# AB\n")
+
+    report = scheduler.ensure_synced(force=True)
+    assert report.errors >= 3
+
+    def error_kinds() -> dict[str, str]:
+        conn = store.connect()
+        try:
+            return {
+                str(row["rel_path"]): str(row["error_kind"])
+                for row in conn.execute("SELECT * FROM sync_errors")
+            }
+        finally:
+            conn.close()
+
+    def page_paths() -> set[str]:
+        conn = store.connect()
+        try:
+            return {str(row[0]) for row in conn.execute("SELECT rel_path FROM pages")}
+        finally:
+            conn.close()
+
+    errors = error_kinds()
+    assert errors.get("broken.md") == "yaml_error"
+    assert errors.get("dup_b.md") == "duplicate_id"
+    assert errors.get("alias_b.md") == "duplicate_alias"
+    assert "good.md" in page_paths()
+
+    # Fixing the malformed card and deleting a duplicate clears their rows.
+    _write(wiki, "broken.md", "---\ntype: concept\ntitle: Fixed\n---\n# Fixed\n")
+    (wiki / "dup_b.md").unlink()
+    scheduler.ensure_synced(force=True)
+
+    errors = error_kinds()
+    assert "broken.md" not in errors
+    assert "dup_b.md" not in errors
+    assert "broken.md" in page_paths()
+
+
+def test_sync_handles_rename_same_card_alias_dedup_and_deprecated_release(
+    tmp_path: Path,
+) -> None:
+    config, store, scheduler = _sync_env(tmp_path)
+    wiki = config.wiki_dir
+
+    card = (
+        "---\n"
+        "type: person\n"
+        "x-kb-id: cao-cao\n"
+        "x-kb-aliases: [孟德]\n"
+        "x-kb-attrs:\n"
+        "  courtesy_name: 孟德\n"
+        "---\n"
+        "# 曹操\n"
+    )
+    _write(wiki, "proj/a-v1.md", card)
+    first = scheduler.ensure_synced(force=True)
+    assert first.errors == 0
+
+    def alias_count() -> int:
+        conn = store.connect()
+        try:
+            return int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM aliases WHERE page_id = 'cao-cao'"
+                ).fetchone()[0]
+            )
+        finally:
+            conn.close()
+
+    assert alias_count() == 1
+
+    (wiki / "proj/a-v1.md").unlink()
+    _write(wiki, "proj/a-v2.md", card)
+    renamed = scheduler.ensure_synced(force=True)
+    assert renamed.errors == 0
+    assert alias_count() == 1
+
+    conn = store.connect()
+    try:
+        rel = conn.execute(
+            "SELECT rel_path FROM pages WHERE id = 'cao-cao'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert rel == "proj/a-v2.md"
+
+    deprecated = card.replace("type: person", "type: person\nstatus: deprecated")
+    _write(wiki, "proj/a-v2.md", deprecated)
+    scheduler.ensure_synced(force=True)
+    assert alias_count() == 0
+
+
+def test_sync_hydrates_rjieba_derives_defaults_and_preserves_concurrent_dirty_marker(
+    tmp_path: Path,
+) -> None:
+    config, store, scheduler = _sync_env(tmp_path, ttl=60.0)
+    wiki = config.wiki_dir
+
+    _write(
+        wiki,
+        "card.md",
+        "---\ntype: concept\ntitle: Root Card\nx-kb-aliases: [根卡]\n---\n# Root\n",
+    )
+    scheduler.ensure_synced(force=True)
+
+    conn = store.connect()
+    try:
+        row = conn.execute(
+            "SELECT id, project FROM pages WHERE rel_path = 'card.md'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row is not None
+    assert row["id"] == "card"
+    assert row["project"] == "_default"
+    assert "根卡" in scheduler.tokenizer._added_words
+
+    # A dirty marker bypasses the TTL fast path.
+    _write(wiki, "card.md", "---\ntype: concept\ntitle: Renamed Root\n---\n# Root\n")
+    os.utime(wiki / "card.md", None)
+    config.dirty_marker_path.parent.mkdir(parents=True, exist_ok=True)
+    config.dirty_marker_path.write_text("dirty", encoding="utf-8")
+
+    report = scheduler.ensure_synced()
+    assert report.indexed >= 1
+    assert not config.dirty_marker_path.exists()
+
+    conn = store.connect()
+    try:
+        title = conn.execute(
+            "SELECT title FROM pages WHERE rel_path = 'card.md'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert title == "Renamed Root"
+
+    # If the sentinel is re-touched mid-scan, it must not be unlinked.
+    _write(wiki, "new.md", "---\ntype: concept\ntitle: New\n---\n# New\n")
+    config.dirty_marker_path.write_text("dirty", encoding="utf-8")
+
+    class _RetouchScheduler(SyncScheduler):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.retouched = False
+
+        def _prepare_candidate(
+            self,
+            rel_posix: str,
+            path: Path,
+            mtime_ns: int,
+            size_bytes: int,
+            adapter: Any,
+        ) -> Any:
+            result = super()._prepare_candidate(
+                rel_posix, path, mtime_ns, size_bytes, adapter
+            )
+            if not self.retouched:
+                self.retouched = True
+                marker = self.config.dirty_marker_path
+                marker.unlink(missing_ok=True)
+                marker.write_text("re-touched", encoding="utf-8")
+                stat = marker.stat()
+                os.utime(
+                    marker,
+                    ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000),
+                )
+            return result
+
+    retouch = _RetouchScheduler(
+        config,
+        store,
+        VaultLock(config.lock_path),
+        SchemaRegistry(config.schemas_dir, config.strict_schema),
+        scheduler.tokenizer,
+        NullEmbeddingAdapter(),
+    )
+    retouch.ensure_synced()
+    assert retouch.retouched is True
+    assert config.dirty_marker_path.exists()
+
+
+def _unit(values: list[float]) -> np.ndarray:
+    arr = np.asarray(values, dtype=np.float32)
+    return arr / np.linalg.norm(arr)
+
+
+class _FixedEmbeddings:
+    enabled = True
+    dim = 4
+    model_id = "fake"
+    model_sha256 = "fake-sha"
+
+    def encode(self, texts: list[str], batch_size: int = 32) -> np.ndarray:
+        return np.asarray(
+            [_unit([1.0, 0.0, 0.0, 0.0]) for _ in texts], dtype=np.float32
+        )
+
+
+class _StubSync:
+    def ensure_synced(self, force: bool = False) -> SyncReport:
+        return SyncReport()
+
+
+def _seed_page(
+    store: IndexStore,
+    conn: Any,
+    *,
+    page_id: str,
+    rel_path: str,
+    project: str,
+    title: str,
+    body: str,
+    aliases: list[tuple[str, str]],
+    embedding: np.ndarray,
+) -> None:
+    record = PageRecord(
+        id=page_id,
+        rel_path=rel_path,
+        sha256="a" * 64,
+        mtime_ns=1,
+        size_bytes=len(body),
+        type="concept",
+        title=title,
+        description=f"{title} description",
+        project=project,
+        status="stable",
+        superseded_by=None,
+        trust_tier="human-reviewed",
+        generated_at=None,
+        stale_after=None,
+        tags=["tag"],
+        aliases=[alias for alias, _ in aliases],
+        attrs={},
+        body=body,
+    )
+    store.upsert_page_record(
+        conn,
+        record,
+        aliases,
+        [],
+        (title, " ".join(alias for alias, _ in aliases), body),
+        embedding,
+    )
+
+
+def test_hybrid_search_alias_pin_and_shared_projects_priority(tmp_path: Path) -> None:
+    config = load_vault_config(tmp_path)
+    config.shared_projects = ("td-game", "shared-history")
+    store = IndexStore(tmp_path / "index.db", vector_dim=4)
+    store.init_schema("fake", 4, "fake-sha")
+
+    conn = store.connect()
+    try:
+        _seed_page(
+            store,
+            conn,
+            page_id="archer",
+            rel_path="td-game/archer.md",
+            project="td-game",
+            title="Archer",
+            body="archer unit tower defence",
+            aliases=[("archer", "x-kb-aliases")],
+            embedding=_unit([1.0, 0.0, 0.0, 0.0]),
+        )
+        _seed_page(
+            store,
+            conn,
+            page_id="war",
+            rel_path="shared-history/war.md",
+            project="shared-history",
+            title="Great War",
+            body="archer archer shared history",
+            aliases=[("cao", "x-kb-aliases")],
+            embedding=_unit([0.0, 1.0, 0.0, 0.0]),
+        )
+        _seed_page(
+            store,
+            conn,
+            page_id="other",
+            rel_path="other-proj/x.md",
+            project="other-proj",
+            title="Other",
+            body="unrelated other",
+            aliases=[("other", "x-kb-aliases")],
+            embedding=_unit([0.0, 0.0, 1.0, 0.0]),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    searcher = HybridSearcher(
+        config, store, _StubSync(), ThreadSafeTokenizer(), _FixedEmbeddings()
+    )
+
+    pinned = searcher.search_wiki("archer")
+    assert pinned["items"][0]["id"] == "archer"
+    assert "alias" in pinned["items"][0]["match_sources"]
+    assert "body" not in pinned["items"][0]
+    assert pinned["mode"] == "hybrid"
+
+    scoped = searcher.search_wiki("archer", project="td-game")
+    projects = [item["project"] for item in scoped["items"]]
+    assert projects[0] == "td-game"
+    assert "shared-history" in projects
+    assert "other-proj" not in projects
+    assert "vector" in scoped["items"][0]["match_sources"]
+    assert scoped["mode"] == "hybrid"
+
+
+def _add_page(
+    store: IndexStore,
+    conn: Any,
+    page_id: str,
+    rel_path: str,
+    status: str,
+    superseded_by: str | None = None,
+    links: list[tuple[str, str]] | None = None,
+) -> None:
+    record = PageRecord(
+        id=page_id,
+        rel_path=rel_path,
+        sha256=("f" + page_id).ljust(64, "e"),
+        mtime_ns=1,
+        size_bytes=1,
+        type="concept",
+        title=page_id,
+        description=None,
+        project="proj",
+        status=status,
+        superseded_by=superseded_by,
+        trust_tier="human-reviewed",
+        generated_at=None,
+        stale_after=None,
+        tags=[],
+        aliases=[],
+        attrs={},
+        body="body",
+    )
+    store.upsert_page_record(
+        conn, record, [], links or [], (page_id, "", "body"), None
+    )
+
+
+def test_get_page_follows_superseded_by_with_cycle_and_hop_guard(tmp_path: Path) -> None:
+    config = load_vault_config(tmp_path)
+    store = IndexStore(tmp_path / "index.db", enable_vectors=False)
+    store.init_schema("null", 0, "")
+
+    conn = store.connect()
+    try:
+        _add_page(
+            store, conn, "v1", "proj/v1.md", "deprecated", "v2.md",
+            [("wiki:proj/v2.md", "superseded_by")],
+        )
+        _add_page(
+            store, conn, "v2", "proj/v2.md", "deprecated", "v3.md",
+            [("wiki:proj/v3.md", "superseded_by")],
+        )
+        _add_page(store, conn, "v3", "proj/v3.md", "stable")
+        _add_page(
+            store, conn, "cyc-a", "proj/cyc-a.md", "deprecated", "cyc-b.md",
+            [("wiki:proj/cyc-b.md", "superseded_by")],
+        )
+        _add_page(
+            store, conn, "cyc-b", "proj/cyc-b.md", "deprecated", "cyc-a.md",
+            [("wiki:proj/cyc-a.md", "superseded_by")],
+        )
+        for index in range(1, 7):
+            _add_page(
+                store,
+                conn,
+                f"h{index}",
+                f"proj/h{index}.md",
+                "deprecated",
+                f"h{index + 1}.md",
+                [(f"wiki:proj/h{index + 1}.md", "superseded_by")],
+            )
+        _add_page(store, conn, "h7", "proj/h7.md", "stable")
+        conn.commit()
+    finally:
+        conn.close()
+
+    searcher = HybridSearcher(
+        config, store, _StubSync(), ThreadSafeTokenizer(), NullEmbeddingAdapter()
+    )
+
+    two_hop = searcher.get_page(rel_path="proj/v1.md")
+    assert two_hop["found"] is True
+    assert two_hop["page"]["id"] == "v3"
+    assert two_hop["superseded_chain"] == ["proj/v1.md", "proj/v2.md", "proj/v3.md"]
+    assert two_hop["superseded_cycle"] is False
+    assert two_hop["superseded_max_hops_reached"] is False
+    assert two_hop["trust_tier"] == "human-reviewed"
+    assert two_hop["sha256"] == "fv3".ljust(64, "e")
+    assert isinstance(two_hop["forward_links"], list)
+    assert two_hop["backlinks"]
+    assert two_hop["backlinks"][0]["src_page_id"] == "v2"
+
+    cycle = searcher.get_page(rel_path="proj/cyc-a.md")
+    assert cycle["superseded_cycle"] is True
+    assert cycle["superseded_max_hops_reached"] is False
+
+    capped = searcher.get_page(rel_path="proj/h1.md")
+    assert capped["superseded_max_hops_reached"] is True
+    assert len(capped["superseded_chain"]) == 6
+    assert capped["page"]["id"] == "h6"
+
+    missing = searcher.get_page()
+    assert missing["found"] is False
+    assert "error" in missing
+    assert searcher.get_page(rel_path="proj/nope.md")["found"] is False
