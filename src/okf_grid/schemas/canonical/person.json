@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "schema://canonical/person",
+  "title": "Person",
+  "type": "object",
+  "properties": {
+    "birth_year": {
+      "type": ["integer", "string", "null"]
+    },
+    "death_year": {
+      "type": ["integer", "string", "null"]
+    },
+    "courtesy_name": {
+      "type": ["string", "null"],
+      "x-alias-source": true
+    },
+    "style_name": {
+      "type": ["string", "null"],
+      "x-alias-source": true
+    },
+    "posthumous_title": {
+      "type": ["string", "null"],
+      "x-alias-source": true
+    },
+    "other_names": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "string"
+      },
+      "x-alias-source": true
+    },
+    "era": {
+      "type": ["string", "null"]
+    },
+    "affiliations": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "string"
+      }
+    },
+    "roles": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "string"
+      }
+    },
+    "ext": {
+      "type": ["object", "null"]
+    }
+  },
+  "required": [],
+  "additionalProperties": false
+}

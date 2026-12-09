@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "schema://canonical/organization",
+  "title": "Organization",
+  "type": "object",
+  "properties": {
+    "founded": {
+      "type": ["string", "null"]
+    },
+    "dissolved": {
+      "type": ["string", "null"]
+    },
+    "headquarters": {
+      "type": ["string", "null"]
+    },
+    "leaders": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "string"
+      }
+    },
+    "other_names": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "string"
+      },
+      "x-alias-source": true
+    },
+    "ext": {
+      "type": ["object", "null"]
+    }
+  },
+  "required": [],
+  "additionalProperties": false
+}
