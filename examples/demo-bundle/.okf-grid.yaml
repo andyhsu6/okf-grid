@@ -1,0 +1,6 @@
+# okf-grid vault configuration for the public demo bundle.
+# Keep this file in version control; it only declares vault-relative options.
+
+# `shared-lore` is shared by every project in this vault.
+shared_projects:
+  - shared-lore

@@ -1,0 +1,35 @@
+{
+  "$schema_notes": "Template for the Obsidian 'Shell commands' community plugin. Merge the command under 'shell_commands' into your vault's .obsidian/plugins/obsidian-shellcommands/data.json, then assign a hotkey in Obsidian settings. The command signs the page that is currently open.",
+  "shell_commands": {
+    "okf-grid-sign-current-page": {
+      "id": "okf-grid-sign-current-page",
+      "name": "Sign current page",
+      "alias": "OKF Grid: Sign Current Page",
+      "enabled": true,
+      "platforms": {
+        "linux": true,
+        "macos": true,
+        "windows": true
+      },
+      "shell": {
+        "executable": "bash",
+        "notes": [
+          "Requires the `okf-grid` CLI to be installed and on your PATH (see README.md).",
+          "Run `okf-grid sign --help` once to confirm the command resolves in your shell.",
+          "On Windows, point `executable` at Git Bash or WSL and keep the same argument format."
+        ]
+      },
+      "command": "okf-grid sign \"{{file_path:relative}}\" --kb \"{{vault_path}}\"",
+      "working_directory": "{{vault_path}}",
+      "hotkey": "Mod+Shift+S",
+      "output_channels": {
+        "stdout": "notification",
+        "stderr": "notification"
+      },
+      "notes": [
+        "`{{file_path:relative}}` is the open note relative to the vault root, for example `wiki/shared-lore/figures/lin-su.md`.",
+        "`okf-grid sign` appends a `human:` verification event to that page and leaves `generated.at` untouched."
+      ]
+    }
+  }
+}
