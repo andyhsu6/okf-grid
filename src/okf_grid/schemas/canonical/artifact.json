@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "schema://canonical/artifact",
+  "title": "Artifact",
+  "type": "object",
+  "properties": {
+    "creator": {
+      "type": ["string", "null"]
+    },
+    "era": {
+      "type": ["string", "null"]
+    },
+    "material": {
+      "type": ["string", "null"]
+    },
+    "other_names": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "string"
+      },
+      "x-alias-source": true
+    },
+    "ext": {
+      "type": ["object", "null"]
+    }
+  },
+  "required": [],
+  "additionalProperties": false
+}

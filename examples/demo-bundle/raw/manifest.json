@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "files": {
+    "shared-lore/chronicle.txt": {
+      "sha256": "b0f420a3ad672388fec5204dbc7542c96acdef98c2d869fa2ed3ac11ae46eb48",
+      "size_bytes": 1829,
+      "registered_at": "2026-12-09T08:00:00Z"
+    }
+  }
+}

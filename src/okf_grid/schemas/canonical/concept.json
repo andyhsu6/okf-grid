@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "schema://canonical/concept",
+  "title": "Concept",
+  "type": "object",
+  "properties": {
+    "domain": {
+      "type": ["string", "null"]
+    },
+    "related_terms": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "string"
+      },
+      "x-alias-source": true
+    },
+    "ext": {
+      "type": ["object", "null"]
+    }
+  },
+  "required": [],
+  "additionalProperties": false
+}

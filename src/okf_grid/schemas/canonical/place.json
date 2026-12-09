@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "schema://canonical/place",
+  "title": "Place",
+  "type": "object",
+  "properties": {
+    "region": {
+      "type": ["string", "null"]
+    },
+    "modern_name": {
+      "type": ["string", "null"],
+      "x-alias-source": true
+    },
+    "historical_names": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "string"
+      },
+      "x-alias-source": true
+    },
+    "coordinates": {
+      "type": ["string", "null"]
+    },
+    "ext": {
+      "type": ["object", "null"]
+    }
+  },
+  "required": [],
+  "additionalProperties": false
+}
