@@ -298,7 +298,7 @@ def test_no_private_leak_in_tracked_files() -> None:
         "/" + "Users/",
         "/" + "home/",
         "C:" + "\\Users\\",
-        "~/" + "codehouse/",
+        "~/" + "private-workspace/",
     ]
     for term in os.environ.get("OKF_GRID_PRIVATE_DENYLIST", "").split(","):
         stripped = term.strip()

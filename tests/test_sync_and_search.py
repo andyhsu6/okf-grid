@@ -337,7 +337,7 @@ def _seed_page(
 
 def test_hybrid_search_alias_pin_and_shared_projects_priority(tmp_path: Path) -> None:
     config = load_vault_config(tmp_path)
-    config.shared_projects = ("td-game", "shared-history")
+    config.shared_projects = ("demo-game", "shared-history")
     store = IndexStore(tmp_path / "index.db", vector_dim=4)
     store.init_schema("fake", 4, "fake-sha")
 
@@ -347,8 +347,8 @@ def test_hybrid_search_alias_pin_and_shared_projects_priority(tmp_path: Path) ->
             store,
             conn,
             page_id="archer",
-            rel_path="td-game/archer.md",
-            project="td-game",
+            rel_path="demo-game/archer.md",
+            project="demo-game",
             title="Archer",
             body="archer unit tower defence",
             aliases=[("archer", "x-kb-aliases")],
@@ -390,9 +390,9 @@ def test_hybrid_search_alias_pin_and_shared_projects_priority(tmp_path: Path) ->
     assert "body" not in pinned["items"][0]
     assert pinned["mode"] == "hybrid"
 
-    scoped = searcher.search_wiki("archer", project="td-game")
+    scoped = searcher.search_wiki("archer", project="demo-game")
     projects = [item["project"] for item in scoped["items"]]
-    assert projects[0] == "td-game"
+    assert projects[0] == "demo-game"
     assert "shared-history" in projects
     assert "other-proj" not in projects
     assert "vector" in scoped["items"][0]["match_sources"]

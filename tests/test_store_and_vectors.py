@@ -97,7 +97,7 @@ def test_vec0_multipartition_search_sorted_globally_by_distance(tmp_path: Path) 
 
         store.upsert_page_record(
             conn,
-            _record(id="td", rel_path="td-game/archer.md", project="td-game"),
+            _record(id="td", rel_path="demo-game/archer.md", project="demo-game"),
             [],
             [],
             ("archer", "", "archer body"),
@@ -114,10 +114,10 @@ def test_vec0_multipartition_search_sorted_globally_by_distance(tmp_path: Path) 
         conn.commit()
 
         rows = store.vector_backend.search_pages(
-            conn, query, ["td-game", "shared-history"], 1
+            conn, query, ["demo-game", "shared-history"], 1
         )
         rows_two = store.vector_backend.search_pages(
-            conn, query, ["td-game", "shared-history"], 2
+            conn, query, ["demo-game", "shared-history"], 2
         )
     finally:
         conn.close()
@@ -126,7 +126,7 @@ def test_vec0_multipartition_search_sorted_globally_by_distance(tmp_path: Path) 
     assert rows[0][1] == "shared-history"
     assert rows[0][2] < 0.05
     assert len(rows_two) == 2, rows_two
-    assert [row[1] for row in rows_two] == ["shared-history", "td-game"]
+    assert [row[1] for row in rows_two] == ["shared-history", "demo-game"]
     assert rows_two[0][2] < rows_two[1][2]
 
 

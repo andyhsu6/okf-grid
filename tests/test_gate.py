@@ -65,16 +65,16 @@ def test_occ_conflict_blocks_stale_write(tmp_path: Path) -> None:
     config, _store, _sync, gate = _env(tmp_path)
 
     created = gate.upsert_page(
-        UpsertRequest(rel_path="/td-game/notes/card.md", card_type="concept", body="# Card\n")
+        UpsertRequest(rel_path="/demo-game/notes/card.md", card_type="concept", body="# Card\n")
     )
     assert created["ok"] is True
-    assert created["rel_path"] == "td-game/notes/card.md"
-    path = config.wiki_dir / "td-game/notes/card.md"
+    assert created["rel_path"] == "demo-game/notes/card.md"
+    path = config.wiki_dir / "demo-game/notes/card.md"
     assert path.is_file()
 
     stale = gate.upsert_page(
         UpsertRequest(
-            rel_path="td-game/notes/card.md",
+            rel_path="demo-game/notes/card.md",
             expected_sha256="0" * 64,
             body="# Conflicting\n",
         )
@@ -84,7 +84,7 @@ def test_occ_conflict_blocks_stale_write(tmp_path: Path) -> None:
     assert stale["current_sha256"] == created["sha256"]
 
     omitted = gate.upsert_page(
-        UpsertRequest(rel_path="td-game/notes/card.md", body="# Omitted\n")
+        UpsertRequest(rel_path="demo-game/notes/card.md", body="# Omitted\n")
     )
     assert omitted["ok"] is False
     assert omitted["error_code"] == "conflict"
@@ -92,7 +92,7 @@ def test_occ_conflict_blocks_stale_write(tmp_path: Path) -> None:
 
     fresh_but_expected = gate.upsert_page(
         UpsertRequest(
-            rel_path="td-game/notes/new.md",
+            rel_path="demo-game/notes/new.md",
             card_type="concept",
             expected_sha256="a" * 64,
         )
@@ -103,7 +103,7 @@ def test_occ_conflict_blocks_stale_write(tmp_path: Path) -> None:
 
     updated = gate.upsert_page(
         UpsertRequest(
-            rel_path="td-game/notes/card.md",
+            rel_path="demo-game/notes/card.md",
             expected_sha256=created["sha256"],
             body="# Card v2\n",
         )
@@ -117,7 +117,7 @@ def test_default_id_project_stale_after_and_replace_mode(tmp_path: Path) -> None
 
     created = gate.upsert_page(
         UpsertRequest(
-            rel_path="td-game/units/archer.md",
+            rel_path="demo-game/units/archer.md",
             card_type="unit",
             title="Archer",
             stale_after="2027-01-02T03:04:05Z",
@@ -125,34 +125,34 @@ def test_default_id_project_stale_after_and_replace_mode(tmp_path: Path) -> None
         )
     )
     assert created["ok"] is True
-    assert created["id"] == "td-game-unit-archer"
+    assert created["id"] == "demo-game-unit-archer"
 
-    doc = read_markdown(config.wiki_dir / "td-game/units/archer.md")
-    assert doc.frontmatter["x-kb-project"] == "td-game"
-    assert doc.frontmatter["x-kb-id"] == "td-game-unit-archer"
+    doc = read_markdown(config.wiki_dir / "demo-game/units/archer.md")
+    assert doc.frontmatter["x-kb-project"] == "demo-game"
+    assert doc.frontmatter["x-kb-id"] == "demo-game-unit-archer"
     assert doc.frontmatter["stale_after"] == "2027-01-02T03:04:05Z"
 
     collision = gate.upsert_page(
         UpsertRequest(
-            rel_path="td-game/units/other.md",
+            rel_path="demo-game/units/other.md",
             card_type="unit",
-            x_kb_id="td-game-unit-archer",
+            x_kb_id="demo-game-unit-archer",
         )
     )
     assert collision["ok"] is False
     assert collision["error_code"] == "id_conflict"
-    assert collision["conflicting_rel_path"] == "td-game/units/archer.md"
+    assert collision["conflicting_rel_path"] == "demo-game/units/archer.md"
 
     scout_path = _write_card(
         config.wiki_dir,
-        "td-game/units/scout.md",
+        "demo-game/units/scout.md",
         "type: unit\ntitle: Scout\nx-custom: keepme\n"
         'stale_after: "2026-05-05T00:00:00Z"\n',
         "# Scout\nold body\n",
     )
     replaced = gate.upsert_page(
         UpsertRequest(
-            rel_path="td-game/units/scout.md",
+            rel_path="demo-game/units/scout.md",
             mode="replace",
             expected_sha256=file_sha256(scout_path),
             card_type="unit",
@@ -162,7 +162,7 @@ def test_default_id_project_stale_after_and_replace_mode(tmp_path: Path) -> None
         )
     )
     assert replaced["ok"] is True
-    assert replaced["id"] == "td-game-unit-scout"
+    assert replaced["id"] == "demo-game-unit-scout"
 
     replaced_doc = read_markdown(scout_path)
     assert replaced_doc.frontmatter["x-custom"] == "keepme"
@@ -240,7 +240,7 @@ def test_alias_dedup_within_project_cross_project_and_same_card(tmp_path: Path) 
 
     first = gate.upsert_page(
         UpsertRequest(
-            rel_path="td-game/people/cao.md",
+            rel_path="demo-game/people/cao.md",
             card_type="person",
             title="Cao",
             x_kb_aliases=["曹操"],
@@ -251,7 +251,7 @@ def test_alias_dedup_within_project_cross_project_and_same_card(tmp_path: Path) 
 
     conflict = gate.upsert_page(
         UpsertRequest(
-            rel_path="td-game/people/cao2.md",
+            rel_path="demo-game/people/cao2.md",
             card_type="person",
             title="Cao2",
             x_kb_aliases=["曹操"],
@@ -275,7 +275,7 @@ def test_alias_dedup_within_project_cross_project_and_same_card(tmp_path: Path) 
 
     same_card = gate.upsert_page(
         UpsertRequest(
-            rel_path="td-game/people/mengde.md",
+            rel_path="demo-game/people/mengde.md",
             card_type="person",
             title="Mengde",
             x_kb_aliases=["孟德"],
@@ -298,8 +298,8 @@ def test_alias_dedup_within_project_cross_project_and_same_card(tmp_path: Path) 
 
     deprecated = gate.upsert_page(
         UpsertRequest(
-            rel_path="td-game/people/cao.md",
-            expected_sha256=file_sha256(config.wiki_dir / "td-game/people/cao.md"),
+            rel_path="demo-game/people/cao.md",
+            expected_sha256=file_sha256(config.wiki_dir / "demo-game/people/cao.md"),
             status="deprecated",
         )
     )
@@ -307,7 +307,7 @@ def test_alias_dedup_within_project_cross_project_and_same_card(tmp_path: Path) 
 
     reuse = gate.upsert_page(
         UpsertRequest(
-            rel_path="td-game/people/cao3.md",
+            rel_path="demo-game/people/cao3.md",
             card_type="person",
             title="Cao3",
             x_kb_aliases=["曹操"],
@@ -323,14 +323,14 @@ def test_dual_track_sources_gate_for_stable_and_draft(tmp_path: Path) -> None:
     (config.raw_dir / "exists.txt").write_text("hello", encoding="utf-8")
 
     empty = gate.upsert_page(
-        UpsertRequest(rel_path="td-game/units/s1.md", card_type="unit", status="stable")
+        UpsertRequest(rel_path="demo-game/units/s1.md", card_type="unit", status="stable")
     )
     assert empty["ok"] is False
     assert empty["error_code"] == "missing_sources"
 
     missing_raw = gate.upsert_page(
         UpsertRequest(
-            rel_path="td-game/units/s2.md",
+            rel_path="demo-game/units/s2.md",
             card_type="unit",
             status="stable",
             sources=[{"resource": "raw://missing.txt"}],
@@ -341,7 +341,7 @@ def test_dual_track_sources_gate_for_stable_and_draft(tmp_path: Path) -> None:
 
     traversal = gate.upsert_page(
         UpsertRequest(
-            rel_path="td-game/units/s3.md",
+            rel_path="demo-game/units/s3.md",
             card_type="unit",
             status="stable",
             sources=[{"resource": "raw://../escape.txt"}],
@@ -352,7 +352,7 @@ def test_dual_track_sources_gate_for_stable_and_draft(tmp_path: Path) -> None:
 
     accepted = gate.upsert_page(
         UpsertRequest(
-            rel_path="td-game/units/s4.md",
+            rel_path="demo-game/units/s4.md",
             card_type="unit",
             status="stable",
             sources=[
@@ -366,7 +366,7 @@ def test_dual_track_sources_gate_for_stable_and_draft(tmp_path: Path) -> None:
 
     draft = gate.upsert_page(
         UpsertRequest(
-            rel_path="td-game/units/s5.md",
+            rel_path="demo-game/units/s5.md",
             card_type="unit",
             status="draft",
             sources=[],
@@ -376,7 +376,7 @@ def test_dual_track_sources_gate_for_stable_and_draft(tmp_path: Path) -> None:
 
     draft_bad = gate.upsert_page(
         UpsertRequest(
-            rel_path="td-game/units/s6.md",
+            rel_path="demo-game/units/s6.md",
             card_type="unit",
             status="draft",
             sources=[{"resource": "raw://../escape.txt"}],
@@ -479,7 +479,7 @@ def test_forbid_human_verified_same_second_demotion_and_length_drop(tmp_path: Pa
 
 def test_superseded_by_rules_and_un_deprecating_cleanup(tmp_path: Path) -> None:
     config, _store, _sync, gate = _env(tmp_path)
-    rel_a = "td-game/notes/a.md"
+    rel_a = "demo-game/notes/a.md"
     path_a = config.wiki_dir / rel_a
 
     created_a = gate.upsert_page(
@@ -487,7 +487,7 @@ def test_superseded_by_rules_and_un_deprecating_cleanup(tmp_path: Path) -> None:
     )
     created_b = gate.upsert_page(
         UpsertRequest(
-            rel_path="td-game/notes/b.md", card_type="concept", title="B", body="# B\n"
+            rel_path="demo-game/notes/b.md", card_type="concept", title="B", body="# B\n"
         )
     )
     assert created_a["ok"] is True and created_b["ok"] is True
@@ -497,7 +497,7 @@ def test_superseded_by_rules_and_un_deprecating_cleanup(tmp_path: Path) -> None:
             rel_path=rel_a,
             expected_sha256=file_sha256(path_a),
             status="stable",
-            superseded_by="/td-game/notes/b.md",
+            superseded_by="/demo-game/notes/b.md",
         )
     )
     assert stable_with_pointer["ok"] is False
@@ -508,7 +508,7 @@ def test_superseded_by_rules_and_un_deprecating_cleanup(tmp_path: Path) -> None:
             rel_path=rel_a,
             expected_sha256=file_sha256(path_a),
             status="deprecated",
-            superseded_by="td-game/notes/b.md",
+            superseded_by="demo-game/notes/b.md",
         )
     )
     assert relative_pointer["ok"] is False
@@ -519,12 +519,12 @@ def test_superseded_by_rules_and_un_deprecating_cleanup(tmp_path: Path) -> None:
             rel_path=rel_a,
             expected_sha256=file_sha256(path_a),
             status="deprecated",
-            superseded_by="/td-game/notes/b.md",
+            superseded_by="/demo-game/notes/b.md",
         )
     )
     assert deprecated["ok"] is True
     doc = read_markdown(path_a)
-    assert doc.frontmatter["superseded_by"] == "/td-game/notes/b.md"
+    assert doc.frontmatter["superseded_by"] == "/demo-game/notes/b.md"
 
     restored = gate.upsert_page(
         UpsertRequest(
@@ -553,7 +553,7 @@ def test_sqlite_failure_keeps_markdown_touches_dirty_and_returns_index_dirty(
 
     result = gate.upsert_page(
         UpsertRequest(
-            rel_path="td-game/notes/fail.md",
+            rel_path="demo-game/notes/fail.md",
             card_type="concept",
             title="Fail",
             body="# Fail\n",
@@ -563,10 +563,10 @@ def test_sqlite_failure_keeps_markdown_touches_dirty_and_returns_index_dirty(
     assert result["index_dirty"] is True
     assert any("SQLite index update failed" in warning for warning in result["warnings"])
 
-    path = config.wiki_dir / "td-game/notes/fail.md"
+    path = config.wiki_dir / "demo-game/notes/fail.md"
     assert path.is_file()
     assert "# Fail" in path.read_text(encoding="utf-8")
-    assert "td-game/notes/fail.md" in (config.wiki_dir / "log.md").read_text(encoding="utf-8")
+    assert "demo-game/notes/fail.md" in (config.wiki_dir / "log.md").read_text(encoding="utf-8")
     assert config.dirty_marker_path.exists()
     assert sync._last_sync_monotonic == 0.0
 
@@ -574,7 +574,7 @@ def test_sqlite_failure_keeps_markdown_touches_dirty_and_returns_index_dirty(
     try:
         rows = int(
             conn.execute(
-                "SELECT COUNT(*) FROM pages WHERE rel_path = ?", ("td-game/notes/fail.md",)
+                "SELECT COUNT(*) FROM pages WHERE rel_path = ?", ("demo-game/notes/fail.md",)
             ).fetchone()[0]
         )
     finally:
@@ -590,7 +590,7 @@ def test_sqlite_failure_keeps_markdown_touches_dirty_and_returns_index_dirty(
     try:
         healed = int(
             conn.execute(
-                "SELECT COUNT(*) FROM pages WHERE rel_path = ?", ("td-game/notes/fail.md",)
+                "SELECT COUNT(*) FROM pages WHERE rel_path = ?", ("demo-game/notes/fail.md",)
             ).fetchone()[0]
         )
     finally:
@@ -602,7 +602,7 @@ def test_begin_immediate_rolls_back_when_aliases_version_fails(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
     config, store, sync, gate = _env(tmp_path)
-    rel = "td-game/notes/atomic.md"
+    rel = "demo-game/notes/atomic.md"
 
     def _boom(conn: Any) -> Any:
         raise RuntimeError("aliases version boom")
@@ -638,7 +638,7 @@ def test_page_record_failure_after_markdown_write_still_marks_dirty(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
     config, store, sync, gate = _env(tmp_path)
-    rel = "td-game/notes/rec.md"
+    rel = "demo-game/notes/rec.md"
 
     def _boom(*args: Any, **kwargs: Any) -> Any:
         raise RuntimeError("record boom")
@@ -664,7 +664,7 @@ def test_log_append_failure_is_warning_and_write_succeeds(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
     config, store, _sync, gate = _env(tmp_path)
-    rel = "td-game/notes/logfail.md"
+    rel = "demo-game/notes/logfail.md"
 
     def _boom(*args: Any, **kwargs: Any) -> Any:
         raise OSError("log disk full")
@@ -686,14 +686,14 @@ def test_non_list_tags_and_aliases_rejected_as_invalid_field(tmp_path: Path) -> 
     _config, _store, _sync, gate = _env(tmp_path)
 
     tags_result = gate.upsert_page(
-        UpsertRequest(rel_path="td-game/notes/tags.md", card_type="concept", tags="abc")
+        UpsertRequest(rel_path="demo-game/notes/tags.md", card_type="concept", tags="abc")
     )
     assert tags_result["ok"] is False
     assert tags_result["error_code"] == "invalid_field"
 
     aliases_result = gate.upsert_page(
         UpsertRequest(
-            rel_path="td-game/notes/aliases.md",
+            rel_path="demo-game/notes/aliases.md",
             card_type="concept",
             x_kb_aliases="曹操",
         )
