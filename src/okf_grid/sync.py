@@ -410,7 +410,12 @@ class SyncScheduler:
                     str(row[0])
                     for row in conn.execute("SELECT rel_path FROM sync_errors")
                 }
-                deleted_paths = (current_db_paths - set(disk_files)) | untyped_skips
+                missing_on_disk = {
+                    rel_path
+                    for rel_path in (current_db_paths - set(disk_files))
+                    if not (self.config.wiki_dir / rel_path).is_file()
+                }
+                deleted_paths = missing_on_disk | untyped_skips
                 for rel_path in sorted(deleted_paths):
                     if self._purge(conn, rel_path):
                         report.deleted += 1
