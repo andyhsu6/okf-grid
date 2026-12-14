@@ -69,6 +69,61 @@ okf-grid sign "wiki/shared-lore/figures/lin-su.md" --kb my-vault
 okf-grid migrate --to 0.3 --kb my-vault
 ```
 
+`--kb` 可省略：省略时按以下顺序自动发现 Vault 根目录：
+
+1. 显式传入的 `--kb <path>` 参数
+2. 环境变量 `OKF_GRID_KB`（纯空白值视为未设置）
+3. 逐级向上查找含 `.okf-grid.yaml` 或 `wiki/index.md` 的最近父目录
+4. 用户级 `~/.config/okf-grid/config.yaml` 中的 `default_vault`（尊重 `XDG_CONFIG_HOME`）
+5. 以上均未命中时明确报错，并列出已检查的位置
+
+因此在 Vault 任意深层子目录都可以直接运行命令，无需重复指定 Vault 路径。
+`service status` 与 `service uninstall` 完全不需要 Vault，可在任意工作目录执行。
+
+### 导入外部语料（`okf-grid ingest`）
+
+`ingest` 从 Git 仓库或本地目录拉取语料，拼装为 `raw/` 下的文档并分批建立索引。
+该能力仅在 CLI 提供，绝不注册为 MCP Tool。
+
+```bash
+okf-grid ingest corpora/example.yaml --dry-run        # 预演，不写任何文件
+okf-grid ingest corpora/example.yaml --batch-size 20  # 正式执行
+okf-grid ingest corpora/example.yaml --no-reindex     # 仅落盘，不建索引
+okf-grid ingest corpora/example.yaml --json           # 输出机器可读报告
+```
+
+清单模板如下（请替换为自己的语料来源）：
+
+```yaml
+version: 1
+project: example-corpus
+# subdir: editions                  # 可选，相对 raw/<project>/
+source:
+  type: git_sparse                  # 也可用 local_dir（path: ../my-corpus）
+  repo: https://example.com/texts.git
+  ref: v1                           # 可选分支或标签
+  root_path: texts                  # 可选仓库内子目录
+items:                              # 一级条目名称或通配模式
+  - "*"
+exclude:
+  - ".DS_Store"
+assembler:
+  type: merge_subdirs_to_md         # 也可用 copy_as_is
+  file_pattern: text.txt
+  fallback_pattern: "*.txt"
+  ignore_files:
+    - "sources.txt"
+  metadata_file: "sources.txt"
+  sort: natural
+  heading_level: 2
+indexing:
+  mode: auto                        # auto | raw_fts | both | none
+  batch_size: 40
+```
+
+`ingest` 绝不覆盖已存在的文件或已登记在 `raw/manifest.json` 中的路径，这些文件会计入
+跳过统计。建议先以 `--dry-run` 查看命中条目数与预计写入字符数。
+
 更多常用命令：
 
 - `okf-grid index-gen` — 根据当前磁盘卡片重新生成根 `wiki/index.md` 目录（保留原有 frontmatter）。
