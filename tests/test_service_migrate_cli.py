@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import plistlib
 from pathlib import Path
@@ -10,10 +11,12 @@ from typing import Any, Self
 import pytest
 from click.testing import CliRunner
 
+import okf_grid.cli as cli_module
 from okf_grid.cli import main
 from okf_grid.config import load_vault_config
 from okf_grid.lint import lint_wiki_bundle
 from okf_grid.migrate import check_upstream_spec
+from okf_grid.server import create_mcp_server
 from okf_grid.service import render_service_definition
 from okf_grid.yaml_io import read_markdown
 
@@ -27,6 +30,7 @@ _SUBCOMMANDS = (
     "lint",
     "spec-check",
     "migrate",
+    "ingest",
 )
 
 
@@ -396,3 +400,121 @@ def test_migrate_v02_root_fallback_rejects_escaping_paths(tmp_path: Path) -> Non
     assert dry.exit_code == 0, _cli_text(dry)
     payload = json.loads(dry.output)
     assert "sub/card.md" not in payload["affected_files"]
+
+
+# ------------------------------------------------------- vault auto-discovery
+def _isolate_vault_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("OKF_GRID_KB", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+
+
+def _cli_vault(tmp_path: Path, name: str = "vault") -> Path:
+    result = CliRunner().invoke(main, ["init", str(tmp_path / name)])
+    assert result.exit_code == 0, _cli_text(result)
+    vault = tmp_path / name
+    config_path = vault / ".okf-grid.yaml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8") + "embedding_enabled: false\n",
+        encoding="utf-8",
+    )
+    return vault
+
+
+def test_cli_auto_discovers_vault_from_nested_subdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_vault_env(monkeypatch, tmp_path)
+    vault = _cli_vault(tmp_path)
+    nested = vault / "wiki" / "sub"
+    nested.mkdir()
+    monkeypatch.chdir(nested)
+
+    result = CliRunner().invoke(main, ["lint"])
+
+    assert result.exit_code == 0, _cli_text(result)
+    assert "errors=0" in result.output
+
+
+def test_cli_service_status_and_uninstall_do_not_require_vault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_vault_env(monkeypatch, tmp_path)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.chdir(empty)
+    monkeypatch.setattr(cli_module, "service_status", lambda manager: {"ok": True})
+    monkeypatch.setattr(cli_module, "uninstall_service", lambda manager: {"ok": True})
+
+    runner = CliRunner()
+    status = runner.invoke(main, ["service", "status"])
+    assert status.exit_code == 0, _cli_text(status)
+    assert json.loads(status.output) == {"ok": True}
+
+    uninstall = runner.invoke(main, ["service", "uninstall"])
+    assert uninstall.exit_code == 0, _cli_text(uninstall)
+    assert json.loads(uninstall.output) == {"ok": True}
+
+    render = runner.invoke(main, ["service", "render"])
+    assert render.exit_code != 0
+    assert "No okf-grid vault found" in _cli_text(render)
+
+
+def test_cli_ingest_resolves_spec_relative_to_vault_and_supports_dry_run_and_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_vault_env(monkeypatch, tmp_path)
+    vault = _cli_vault(tmp_path)
+    book = tmp_path / "corpus" / "BookA"
+    book.mkdir(parents=True)
+    (book / "text.txt").write_text("chapter body\n", encoding="utf-8")
+
+    corpora = vault / "corpora"
+    corpora.mkdir()
+    (corpora / "sample.yaml").write_text(
+        "version: 1\n"
+        "project: sample-project\n"
+        "source:\n"
+        "  type: local_dir\n"
+        "  path: ../../corpus\n"
+        "items:\n"
+        "  - BookA\n"
+        "assembler:\n"
+        "  type: merge_subdirs_to_md\n",
+        encoding="utf-8",
+    )
+    nested = vault / "wiki" / "sub"
+    nested.mkdir()
+    monkeypatch.chdir(nested)
+    runner = CliRunner()
+
+    dry = runner.invoke(main, ["ingest", "corpora/sample.yaml", "--dry-run", "--json"])
+    assert dry.exit_code == 0, _cli_text(dry)
+    dry_payload = json.loads(dry.output)
+    assert dry_payload["dry_run"] is True
+    assert dry_payload["files_created"] == 0
+    assert dry_payload["items_matched"] == 1
+    assert dry_payload["spec_path"] == "corpora/sample.yaml"
+    assert dry_payload["target_dir"] == "sample-project"
+    assert dry_payload["indexing"]["mode"] == "none"
+
+    real = runner.invoke(main, ["ingest", "corpora/sample.yaml", "--json"])
+    assert real.exit_code == 0, _cli_text(real)
+    real_payload = json.loads(real.output)
+    assert real_payload["files_created"] == 1
+    assert real_payload["indexing"]["mode"] in ("both", "raw_fts")
+    assert real_payload["indexing"]["fts_indexed"] == 1
+
+    missing = runner.invoke(main, ["ingest", "corpora/absent.yaml", "--json"])
+    assert missing.exit_code != 0
+    assert "Ingest spec not found" in _cli_text(missing)
+
+
+def test_cli_ingest_is_not_exposed_as_mcp_tool(tmp_path: Path) -> None:
+    vault = _cli_vault(tmp_path)
+    server = create_mcp_server(vault)
+
+    tools = asyncio.run(server.list_tools())
+    names = {tool.name for tool in tools}
+
+    assert len(names) == 8
+    assert not any("ingest" in name for name in names)
