@@ -628,3 +628,43 @@ def test_ingest_batched_vec_stage_when_vectors_enabled(
     assert report.indexing.batches >= 3
     assert calls.count("vec") == 3
     assert any("vec batch" in message for message in messages)
+
+
+def test_ingest_exclude_removes_matching_entries(tmp_path: Path) -> None:
+    vault = _make_vault(tmp_path / "vault")
+    for name in ("vol1", "vol2", "vol3"):
+        volume = tmp_path / "corpus" / name
+        volume.mkdir(parents=True)
+        (volume / "text.txt").write_text(f"{name} body\n", encoding="utf-8")
+
+    spec = load_ingest_spec(
+        _source_spec(
+            tmp_path,
+            items=["vol*"],
+            exclude=["vol2"],
+            assembler={"type": "merge_subdirs_to_md"},
+        )
+    )
+    runtime = _build_runtime(vault)
+
+    report = run_ingest(runtime, spec, no_reindex=True)
+
+    assert report.items_matched == 2
+    assert report.files_created == 2
+    target = vault / "raw" / "sample-project"
+    assert (target / "vol1.md").is_file()
+    assert (target / "vol3.md").is_file()
+    assert not (target / "vol2.md").exists()
+
+    glob_spec = load_ingest_spec(
+        _source_spec(
+            tmp_path,
+            items=["vol*"],
+            exclude=["vol?"],
+            assembler={"type": "merge_subdirs_to_md"},
+        )
+    )
+    glob_report = run_ingest(runtime, glob_spec, no_reindex=True)
+
+    assert glob_report.items_matched == 0
+    assert glob_report.files_created == 0
