@@ -100,7 +100,10 @@ def test_mcp_server_tools_and_resources_have_non_empty_descriptions(
         )
 
     resources = asyncio.run(server.list_resources())
-    assert len(resources) >= 1
+    assert {str(resource.uri) for resource in resources} == {
+        "schema://list",
+        "vault://overview",
+    }
     for resource in resources:
         assert isinstance(resource.description, str) and resource.description.strip(), (
             f"resource {resource.uri!r} has empty description"
@@ -239,3 +242,103 @@ def test_mcp_reindex_all_scopes_full_rebuild_and_invalid_scope(
 
     with pytest.raises(ToolError):
         asyncio.run(server.call_tool("wiki_reindex", {"scope": "bogus"}))
+
+
+def test_vault_overview_empty_auto_sync_and_invalid_stale_tolerance(
+    tmp_path: Path,
+) -> None:
+    vault = _make_vault(tmp_path)
+    server = create_mcp_server(vault)
+
+    empty, empty_mime = _resource_payload(server, "vault://overview")
+    assert empty_mime == "application/json"
+    assert empty["vault_layout_version"] == 1
+    assert empty["shared_projects"] == ["shared-history"]
+    assert empty["projects"] == []
+
+    shared = vault / "wiki" / "shared-history" / "a.md"
+    shared.parent.mkdir(parents=True, exist_ok=True)
+    shared.write_text(
+        "---\n"
+        "type: concept\n"
+        "title: Shared Expired\n"
+        'stale_after: "2020-01-01T00:00:00Z"\n'
+        "---\n# Shared Expired\n",
+        encoding="utf-8",
+    )
+    demo = vault / "wiki" / "demo"
+    demo.mkdir(parents=True, exist_ok=True)
+    (demo / "b.md").write_text(
+        "---\ntype: person\ntitle: Demo Person\n---\n# Demo Person\n",
+        encoding="utf-8",
+    )
+    (demo / "c.md").write_text(
+        "---\n"
+        "type: concept\n"
+        "title: Demo Concept\n"
+        'stale_after: "not-a-date"\n'
+        "---\n# Demo Concept\n",
+        encoding="utf-8",
+    )
+
+    overview, _mime = _resource_payload(server, "vault://overview")
+    projects = overview["projects"]
+    assert [entry["project"] for entry in projects] == ["demo", "shared-history"]
+
+    demo_entry = projects[0]
+    assert demo_entry["is_shared"] is False
+    assert demo_entry["page_count"] == 2
+    assert demo_entry["stale_count"] == 0
+    assert list(demo_entry["types"].keys()) == ["concept", "person"]
+
+    shared_entry = projects[1]
+    assert shared_entry["is_shared"] is True
+    assert shared_entry["page_count"] == 1
+    assert shared_entry["stale_count"] == 1
+
+
+def test_wiki_search_mcp_passes_exclude_stale_and_exposes_stale_fields(
+    tmp_path: Path,
+) -> None:
+    vault = _make_vault(tmp_path)
+    runtime = build_vault_runtime(vault)
+    server = create_mcp_server(vault, runtime)
+
+    valid = _call(
+        server,
+        "wiki_upsert_page",
+        {
+            "rel_path": "demo/valid.md",
+            "card_type": "concept",
+            "title": "Valid Card",
+            "body": "omnikey " + " ".join(f"filler{i}" for i in range(60)),
+        },
+    )
+    assert valid["ok"] is True
+    expired = _call(
+        server,
+        "wiki_upsert_page",
+        {
+            "rel_path": "demo/expired.md",
+            "card_type": "concept",
+            "title": "Expired Card",
+            "body": "omnikey",
+            "stale_after": "2020-01-01T00:00:00Z",
+        },
+    )
+    assert expired["ok"] is True
+
+    everything = _call(server, "wiki_search", {"query": "omnikey"})
+    by_id = {item["rel_path"]: item for item in everything["items"]}
+    assert set(by_id) == {"demo/valid.md", "demo/expired.md"}
+    assert everything["items"][0]["rel_path"] == "demo/valid.md"
+    assert by_id["demo/valid.md"]["stale_after"] is None
+    assert by_id["demo/valid.md"]["is_stale"] is False
+    assert by_id["demo/expired.md"]["stale_after"] == "2020-01-01T00:00:00Z"
+    assert by_id["demo/expired.md"]["is_stale"] is True
+
+    filtered = _call(
+        server, "wiki_search", {"query": "omnikey", "exclude_stale": True}
+    )
+    assert [item["rel_path"] for item in filtered["items"]] == ["demo/valid.md"]
+    assert filtered["items"][0]["is_stale"] is False

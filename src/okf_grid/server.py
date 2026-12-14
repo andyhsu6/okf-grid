@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from contextlib import closing
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -15,9 +16,10 @@ from okf_grid.embeddings import EmbeddingAdapter, create_embedding_adapter
 from okf_grid.gate import UpsertRequest, WriteGate
 from okf_grid.lint import VaultLinter
 from okf_grid.lock import VaultLock
+from okf_grid.okf_adapters import read_bundle_adapter
 from okf_grid.raw_indexer import RawIndexer
 from okf_grid.schema_registry import SchemaRegistry
-from okf_grid.search import HybridSearcher
+from okf_grid.search import HybridSearcher, is_stale_timestamp
 from okf_grid.store import IndexStore
 from okf_grid.sync import SyncScheduler
 from okf_grid.tokenizer import ThreadSafeTokenizer
@@ -84,7 +86,7 @@ def build_vault_runtime(vault_root: Path) -> VaultRuntime:
 def create_mcp_server(
     vault_root: Path, runtime: VaultRuntime | None = None
 ) -> MCPServer:
-    """Build an MCP server with the exact 8 tools and 3 JSON schema resources."""
+    """Build an MCP server with the exact 8 tools, 2 static resources, and 2 resource templates."""
 
     runtime = runtime or build_vault_runtime(vault_root)
     server = MCPServer("okf-grid")
@@ -96,10 +98,13 @@ def create_mcp_server(
         card_type: str | None = None,
         status: str | None = None,
         top_k: int = 10,
+        exclude_stale: bool = False,
     ) -> dict[str, Any]:
-        """Hybrid search (exact-alias pin + FTS5 + vector RRF) over wiki pages.
+        """Hybrid search (exact-alias pin + FTS5 + vector RRF) over synthesized wiki cards.
 
-        Optionally scope by project (including shared projects), card_type, or status.
+        Call before designing features, modifying finalized rules/specs, troubleshooting cross-session
+        issues, or referencing domain facts. Scoping by project automatically includes configured
+        shared_projects; set exclude_stale=True to omit cards past their stale_after timestamp.
         """
         return runtime.searcher.search_wiki(
             query,
@@ -107,6 +112,7 @@ def create_mcp_server(
             card_type=card_type,
             status=status,
             top_k=top_k,
+            exclude_stale=exclude_stale,
         )
 
     @server.tool()
@@ -120,8 +126,8 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         """Query structured wiki cards with filter DSL, projection, sorting, and pagination.
 
-        Supports operators {=, !=, <, <=, >, >=, in, contains, is_null, not_null}
-        over reserved card columns and attrs.<key> fields.
+        Call when you need exact filtering or enumeration by card type, status, stale_after, or
+        structured attrs.<key> fields. Supports {=, !=, <, <=, >, >=, in, contains, is_null, not_null}.
         """
         runtime.sync.ensure_synced()
         with closing(runtime.store.connect()) as conn:
@@ -198,9 +204,11 @@ def create_mcp_server(
         verified: list[dict[str, Any]] | None = None,
         force: bool = False,
     ) -> dict[str, Any]:
-        """Create or update a wiki card through schema, alias, and source gates.
+        """Create or update a wiki card through schema, alias, and source verification gates.
 
-        Updates to existing pages require expected_sha256 for optimistic concurrency control.
+        Use only for finalized rules, architecture decisions, or verified, source-backed long-term
+        knowledge (never temporary drafts or unsourced guesses). Updating an existing page requires
+        expected_sha256 from wiki_get_page for optimistic concurrency control.
         """
         request = UpsertRequest(
             rel_path=rel_path,
@@ -304,6 +312,27 @@ def create_mcp_server(
             runtime.registry.get_resource(
                 f"schema://domain/{project}/{type_name}"
             ),
+            ensure_ascii=False,
+        )
+
+    @server.resource("vault://overview", mime_type="application/json")
+    def vault_overview_resource() -> str:
+        """Return a compact vault overview of projects, card types, shared namespaces, and stale counts."""
+        runtime.sync.ensure_synced()
+        adapter, _, _ = read_bundle_adapter(runtime.config.wiki_dir)
+        now = datetime.now(UTC)
+        with closing(runtime.store.connect()) as conn:
+            projects = runtime.store.get_vault_overview(
+                conn,
+                runtime.config.shared_projects,
+                lambda raw: is_stale_timestamp(raw, adapter, now),
+            )
+        return json.dumps(
+            {
+                "vault_layout_version": runtime.config.vault_layout_version,
+                "shared_projects": list(runtime.config.shared_projects),
+                "projects": projects,
+            },
             ensure_ascii=False,
         )
 
