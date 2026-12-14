@@ -517,3 +517,44 @@ def test_fix_rewrites_card_title_and_preserves_generated_at(tmp_path: Path) -> N
     doc = read_markdown(wiki / "card.md")
     assert doc.frontmatter["title"] == "123"
     assert doc.frontmatter["generated"]["at"] == "2026-01-01T00:00:00Z"
+
+
+def test_lint_reports_e002_on_non_utf8_markdown_and_rejects_manifest_escape(
+    tmp_path: Path,
+) -> None:
+    config, store, lock, scheduler, _tokenizer, _embeddings = _env(tmp_path)
+    wiki = config.wiki_dir
+    _write(wiki, "index.md", '---\nokf_version: "0.3"\n---\n# Root\n')
+    (wiki / "bad_bytes.md").write_bytes(b"\xff\xfe\x00invalid utf-8")
+
+    # Place a real file outside raw_dir with a matching hash in manifest.json.
+    outside = tmp_path / "secret.txt"
+    outside.write_text("outside", encoding="utf-8")
+    from okf_grid.yaml_io import file_sha256
+
+    manifest = {
+        "version": 1,
+        "files": {
+            "../secret.txt": {
+                "sha256": file_sha256(outside),
+                "size_bytes": outside.stat().st_size,
+                "registered_at": "2026-01-01T00:00:00Z",
+            }
+        },
+    }
+    (config.raw_dir / "manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+
+    linter = VaultLinter(config, store, lock, scheduler)
+    report = linter.run()
+    e002_paths = {
+        item["path"] for item in report["errors"] if item["code"] == "E002"
+    }
+    drift_paths = {
+        item["path"]
+        for item in report["warnings"]
+        if item["code"] == "raw_sha256_drift"
+    }
+    assert "bad_bytes.md" in e002_paths
+    assert "../secret.txt" in drift_paths

@@ -609,3 +609,70 @@ def test_sync_integrity_error_removes_stale_page_and_heals_after_other_file_dele
 
     assert page_rows == {"b.md": "shared-1"}
     assert error_rows == []
+
+
+def test_sync_skips_vanished_file_without_yaml_error_and_bumps_aliases_version_on_error_purge(
+    tmp_path: Path,
+) -> None:
+    config, store, scheduler = _sync_env(tmp_path, ttl=0.0)
+    wiki = config.wiki_dir
+
+    # 1. File disappears between scan and read -> must not record yaml_error.
+    _write(wiki, "vanish.md", "---\ntype: concept\ntitle: Vanish\n---\n# Vanish\n")
+
+    class _VanishScheduler(SyncScheduler):
+        def _prepare_candidate(
+            self,
+            rel_posix: str,
+            path: Path,
+            mtime_ns: int,
+            size_bytes: int,
+            adapter: Any,
+        ) -> Any:
+            if rel_posix == "vanish.md" and path.exists():
+                path.unlink()
+            return super()._prepare_candidate(
+                rel_posix, path, mtime_ns, size_bytes, adapter
+            )
+
+    vanish_sync = _VanishScheduler(
+        config,
+        store,
+        VaultLock(config.lock_path),
+        SchemaRegistry(config.schemas_dir, config.strict_schema),
+        scheduler.tokenizer,
+        NullEmbeddingAdapter(),
+    )
+    vanish_report = vanish_sync.ensure_synced(force=True)
+    assert vanish_report.errors == 0
+    conn = store.connect()
+    try:
+        assert conn.execute("SELECT rel_path FROM sync_errors").fetchall() == []
+    finally:
+        conn.close()
+
+    # 2. Breaking an already-indexed page purges it and increments aliases_version.
+    _write(
+        wiki,
+        "good.md",
+        "---\ntype: concept\ntitle: Good\nx-kb-aliases: [好卡]\n---\n# Good\n",
+    )
+    scheduler.ensure_synced(force=True)
+    conn = store.connect()
+    try:
+        version_before = int(store.get_meta(conn, "aliases_version") or "0")
+    finally:
+        conn.close()
+
+    _write(wiki, "good.md", "---\ntype: [broken\n---\n# Broken\n")
+    stat = (wiki / "good.md").stat()
+    os.utime(wiki / "good.md", ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    broken_report = scheduler.ensure_synced(force=False)
+    assert broken_report.errors == 1
+
+    conn = store.connect()
+    try:
+        version_after = int(store.get_meta(conn, "aliases_version") or "0")
+    finally:
+        conn.close()
+    assert version_after > version_before

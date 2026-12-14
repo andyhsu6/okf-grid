@@ -337,3 +337,62 @@ def test_spec_check_parses_upstream_spec_md_and_migrate_v02_to_v03(
     unsupported_text = _cli_text(unsupported)
     assert "Unsupported target OKF version" in unsupported_text
     assert "Traceback" not in unsupported_text
+
+
+def test_sign_page_rounds_up_subsecond_generated_at(tmp_path: Path) -> None:
+    runner = CliRunner()
+    vault = tmp_path / "vault-subsec"
+    assert runner.invoke(main, ["init", str(vault)]).exit_code == 0
+
+    card = vault / "wiki" / "proj" / "subsec.md"
+    card.parent.mkdir(parents=True)
+    card.write_text(
+        "---\n"
+        "type: concept\n"
+        "title: Subsec\n"
+        "generated:\n"
+        "  by: machine:test\n"
+        '  at: "2999-01-01T00:00:00.500Z"\n'
+        "---\n"
+        "# Subsec\n",
+        encoding="utf-8",
+    )
+
+    result = runner.invoke(
+        main, ["sign", "proj/subsec.md", "--kb", str(vault), "--signer", "alice"]
+    )
+    assert result.exit_code == 0, _cli_text(result)
+    payload = json.loads(result.output)
+    assert payload["verified_at"] == "2999-01-01T00:00:01Z"
+    assert payload["trust_tier"] == "human-reviewed"
+    assert 'at: "2999-01-01T00:00:00.500Z"' in card.read_text(encoding="utf-8")
+
+
+def test_migrate_v02_root_fallback_rejects_escaping_paths(tmp_path: Path) -> None:
+    runner = CliRunner()
+    vault = tmp_path / "vault-escape"
+    wiki = vault / "wiki"
+    (wiki / "sub").mkdir(parents=True)
+    (vault / ".okf-grid.yaml").write_text("embedding_enabled: false\n", encoding="utf-8")
+    (vault / "outside.md").write_text("# Outside\n", encoding="utf-8")
+    (wiki / "index.md").write_text(
+        "---\nokf_version: 0.2\ntitle: KB\n---\n# KB\n", encoding="utf-8"
+    )
+    (wiki / "sub" / "target.md").write_text("# Target\n", encoding="utf-8")
+    (wiki / "sub" / "card.md").write_text(
+        "---\n"
+        "type: concept\n"
+        "title: Esc\n"
+        "status: deprecated\n"
+        "superseded_by: ../outside.md\n"
+        "sources:\n"
+        "  - resource: ../wiki/sub/target.md\n"
+        "---\n"
+        "# Esc\n",
+        encoding="utf-8",
+    )
+
+    dry = runner.invoke(main, ["migrate", "--to", "0.3", "--dry-run", "--kb", str(vault)])
+    assert dry.exit_code == 0, _cli_text(dry)
+    payload = json.loads(dry.output)
+    assert "sub/card.md" not in payload["affected_files"]

@@ -410,7 +410,11 @@ def lint_wiki_bundle(
         if not resolved_path.is_relative_to(wiki_root):
             continue
 
-        raw_text = _raw_text(path)
+        try:
+            raw_text = _raw_text(path)
+        except OSError as exc:
+            _emit(errors, rel_posix, 1, "error", "E002", str(exc))
+            continue
         is_root_index = path.name == "index.md" and path.parent == wiki_dir
 
         if path.name == "index.md" and not is_root_index:
@@ -486,6 +490,9 @@ def _lint_root_index(
             _emit(errors, rel_posix, 1, "error", "E007", str(exc))
         else:
             _emit(errors, rel_posix, 1, "error", "E002", str(exc))
+        return
+    except (UnicodeDecodeError, OSError) as exc:
+        _emit(errors, rel_posix, 1, "error", "E002", str(exc))
         return
 
     if not doc.has_frontmatter:
@@ -573,6 +580,9 @@ def _lint_regular(
             _emit(errors, rel_posix, 1, "error", "E007", str(exc))
         else:
             _emit(errors, rel_posix, 1, "error", "E002", str(exc))
+        return
+    except (UnicodeDecodeError, OSError) as exc:
+        _emit(errors, rel_posix, 1, "error", "E002", str(exc))
         return
 
     fm = doc.frontmatter
@@ -947,6 +957,7 @@ class VaultLinter:
 
             manifest_path = self.config.raw_dir / "manifest.json"
             if manifest_path.is_file():
+                raw_root = self.config.raw_dir.resolve()
                 try:
                     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
@@ -958,8 +969,13 @@ class VaultLinter:
                             expected = (
                                 meta.get("sha256") if isinstance(meta, dict) else None
                             )
-                            candidate = self.config.raw_dir / rel_path
-                            drifted = not candidate.is_file()
+                            try:
+                                candidate = (self.config.raw_dir / rel_path).resolve()
+                                inside = candidate.is_relative_to(raw_root)
+                            except (OSError, ValueError):
+                                inside = False
+                                candidate = self.config.raw_dir
+                            drifted = (not inside) or (not candidate.is_file())
                             if not drifted:
                                 try:
                                     drifted = file_sha256(candidate) != expected

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -157,6 +158,27 @@ def _parse_external_validator_cmd(raw_cfg: dict[str, Any]) -> list[str] | None:
     return [str(item) for item in value]
 
 
+def _parse_bool(raw_cfg: dict[str, Any], key: str, default: bool) -> bool:
+    if key not in raw_cfg or raw_cfg[key] is None:
+        return default
+    value = raw_cfg[key]
+    if not isinstance(value, bool):
+        raise TypeError(f"{key} must be a boolean, got {type(value)!r}")
+    return value
+
+
+def _parse_sync_ttl_sec(raw_cfg: dict[str, Any], default: float = 2.0) -> float:
+    if "sync_ttl_sec" not in raw_cfg or raw_cfg["sync_ttl_sec"] is None:
+        return default
+    value = raw_cfg["sync_ttl_sec"]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"sync_ttl_sec must be a number, got {type(value)!r}")
+    ttl = float(value)
+    if not math.isfinite(ttl) or ttl < 0.0:
+        raise ValueError(f"sync_ttl_sec must be finite and >= 0, got {ttl!r}")
+    return ttl
+
+
 def load_vault_config(vault_root: Path) -> VaultConfig:
     """Load ``<vault_root>/.okf-grid.yaml`` and resolve the vault layout."""
 
@@ -174,13 +196,13 @@ def load_vault_config(vault_root: Path) -> VaultConfig:
         db_path=index_dir / "index.db",
         lock_path=index_dir / "write.lock",
         dirty_marker_path=index_dir / "sync.dirty",
-        strict_schema=bool(raw_cfg.get("strict_schema", False)),
+        strict_schema=_parse_bool(raw_cfg, "strict_schema", False),
         shared_projects=_parse_shared_projects(raw_cfg),
         embedding_model_dir=_parse_embedding_model_dir(raw_cfg, root),
-        embedding_enabled=bool(raw_cfg.get("embedding_enabled", True)),
+        embedding_enabled=_parse_bool(raw_cfg, "embedding_enabled", True),
         raw_text_extensions=_parse_raw_text_extensions(raw_cfg),
         raw_index_mode=_parse_raw_index_mode(raw_cfg),
         repo_roots=_parse_repo_roots(raw_cfg, root),
         external_validator_cmd=_parse_external_validator_cmd(raw_cfg),
-        sync_ttl_sec=float(raw_cfg.get("sync_ttl_sec", 2.0)),
+        sync_ttl_sec=_parse_sync_ttl_sec(raw_cfg, 2.0),
     )

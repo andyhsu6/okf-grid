@@ -51,7 +51,7 @@ class _Prepared:
 class _CandidateParse:
     """Outcome of parsing one candidate file."""
 
-    kind: Literal["ok", "error", "untyped"]
+    kind: Literal["ok", "error", "untyped", "missing"]
     prepared: _Prepared | None = None
     error: tuple[str, int, str, str] | None = None
 
@@ -125,6 +125,8 @@ class SyncScheduler:
 
         try:
             doc = read_markdown(path)
+        except FileNotFoundError:
+            return _CandidateParse(kind="missing")
         except (YAMLFormatError, UnicodeDecodeError, OSError) as exc:
             return _CandidateParse(
                 kind="error",
@@ -397,6 +399,7 @@ class SyncScheduler:
 
         prepared_list: list[_Prepared] = []
         untyped_skips: set[str] = set()
+        vanished_paths: set[str] = set()
         pending_errors: list[tuple[str, int, str, str]] = []
         for rel_posix in candidates:
             path, mtime_ns, size_bytes = disk_files[rel_posix]
@@ -407,6 +410,8 @@ class SyncScheduler:
                 prepared_list.append(result.prepared)
             elif result.kind == "error" and result.error is not None:
                 pending_errors.append(result.error)
+            elif result.kind == "missing":
+                vanished_paths.add(rel_posix)
             else:
                 untyped_skips.add(rel_posix)
                 report.skipped += 1
@@ -445,13 +450,20 @@ class SyncScheduler:
                     for rel_path in (current_db_paths - set(disk_files))
                     if not (self.config.wiki_dir / rel_path).is_file()
                 }
-                deleted_paths = missing_on_disk | untyped_skips
+                confirmed_vanished = {
+                    rel_path
+                    for rel_path in vanished_paths
+                    if not (self.config.wiki_dir / rel_path).is_file()
+                }
+                deleted_paths = missing_on_disk | untyped_skips | confirmed_vanished
                 for rel_path in sorted(deleted_paths):
                     if self._purge(conn, rel_path):
                         report.deleted += 1
 
+                purged_for_error = False
                 for error in pending_errors:
-                    self.store.delete_page_by_rel_path(conn, error[0])
+                    if self._purge(conn, error[0]):
+                        purged_for_error = True
                     self.store.record_sync_error(conn, *error)
                     report.errors += 1
 
@@ -461,6 +473,10 @@ class SyncScheduler:
                     embedding = vectors[index] if vectors is not None else None
                     try:
                         stat = path.stat()
+                    except FileNotFoundError:
+                        if self._purge(conn, rel_path):
+                            report.deleted += 1
+                        continue
                     except OSError:
                         continue
                     if (
@@ -475,9 +491,14 @@ class SyncScheduler:
                             adapter,
                         )
                         if reparsed.kind == "error" and reparsed.error is not None:
-                            self.store.delete_page_by_rel_path(conn, rel_path)
+                            if self._purge(conn, rel_path):
+                                purged_for_error = True
                             self.store.record_sync_error(conn, *reparsed.error)
                             report.errors += 1
+                            continue
+                        if reparsed.kind == "missing":
+                            if self._purge(conn, rel_path):
+                                report.deleted += 1
                             continue
                         if reparsed.kind == "untyped" or reparsed.prepared is None:
                             if self._purge(conn, rel_path):
@@ -508,7 +529,8 @@ class SyncScheduler:
                             err_kind = "duplicate_id"
                         else:
                             err_kind = "integrity_error"
-                        self.store.delete_page_by_rel_path(conn, rel_path)
+                        if self._purge(conn, rel_path):
+                            purged_for_error = True
                         self.store.record_sync_error(
                             conn,
                             rel_path,
@@ -518,14 +540,17 @@ class SyncScheduler:
                         )
                         report.errors += 1
 
-                if report.indexed > 0 or report.deleted > 0:
+                if report.indexed > 0 or report.deleted > 0 or purged_for_error:
                     self.store.increment_aliases_version(conn)
                 if pages_vec_stale:
                     self.store.set_meta(conn, "pages_vec_stale", "0")
                 self.store.set_meta(conn, "last_sync_ts", str(time.time()))
                 conn.commit()
                 self._hydrate_tokenizer_if_needed(conn)
-                self._last_sync_monotonic = time.monotonic()
+                if vanished_paths - confirmed_vanished:
+                    self._last_sync_monotonic = 0.0
+                else:
+                    self._last_sync_monotonic = time.monotonic()
 
                 if (
                     dirty_before is not None

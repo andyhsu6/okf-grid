@@ -172,8 +172,17 @@ def test_demo_bundle_passes_builtin_lint_and_upstream_strict_rules(tmp_path: Pat
     assert result["counts"]["warning"] == 0, result["warnings"]
     assert all(item["code"] != "orphan_pages" for item in result["warnings"])
 
-    validator_path = Path(os.environ.get("OKF_UPSTREAM_VALIDATE_PY", "/tmp/okf_validate.py"))
-    if not validator_path.is_file():
+    env_validator = os.environ.get("OKF_UPSTREAM_VALIDATE_PY")
+    candidate_validators = (
+        [Path(env_validator)]
+        if env_validator
+        else [
+            Path("/tmp/okf_validate.py"),
+            Path.home() / ".cache" / "okf-grid" / "tools" / "okf_validate.py",
+        ]
+    )
+    validator_path = next((p for p in candidate_validators if p.is_file()), None)
+    if validator_path is None:
         pytest.skip("Upstream okf validate.py not found")
 
     proc = subprocess.run(

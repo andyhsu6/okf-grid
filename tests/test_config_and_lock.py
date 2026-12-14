@@ -106,6 +106,32 @@ def test_load_yaml_rejects_non_mapping_and_bad_index_mode(
         load_vault_config(tmp_path)
 
 
+def test_load_yaml_rejects_non_bool_flags_and_negative_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OKF_GRID_EMBEDDING_MODEL_DIR", raising=False)
+    config_path = tmp_path / ".okf-grid.yaml"
+
+    for bad_bool_yaml in (
+        'strict_schema: "false"\n',
+        'embedding_enabled: "no"\n',
+        "strict_schema: 1\n",
+        "embedding_enabled: 0\n",
+    ):
+        config_path.write_text(bad_bool_yaml, encoding="utf-8")
+        with pytest.raises(TypeError):
+            load_vault_config(tmp_path)
+
+    for bad_ttl_yaml in ("sync_ttl_sec: -0.5\n", "sync_ttl_sec: -10\n"):
+        config_path.write_text(bad_ttl_yaml, encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_vault_config(tmp_path)
+
+    config_path.write_text("sync_ttl_sec: true\n", encoding="utf-8")
+    with pytest.raises(TypeError):
+        load_vault_config(tmp_path)
+
+
 def test_vault_lock_excludes_concurrent_threads(tmp_path: Path) -> None:
     lock = VaultLock(tmp_path / ".index" / "write.lock", timeout=5.0)
     counter = 0

@@ -700,3 +700,29 @@ def test_non_list_tags_and_aliases_rejected_as_invalid_field(tmp_path: Path) -> 
     )
     assert aliases_result["ok"] is False
     assert aliases_result["error_code"] == "invalid_field"
+
+
+def test_rel_path_normalizes_duplicate_slashes_and_rejects_dot_segments(
+    tmp_path: Path,
+) -> None:
+    config, store, _sync, gate = _env(tmp_path)
+
+    created = gate.upsert_page(
+        UpsertRequest(
+            rel_path="demo-game//notes///card.md",
+            card_type="concept",
+            title="Norm Card",
+            body="# Norm\n",
+        )
+    )
+    assert created["ok"] is True
+    assert created["rel_path"] == "demo-game/notes/card.md"
+    assert (config.wiki_dir / "demo-game/notes/card.md").is_file()
+    assert _page_count(store, "demo-game/notes/card.md") == 1
+
+    for bad_path in ("./demo-game/notes/a.md", "demo-game/./notes/a.md"):
+        rejected = gate.upsert_page(
+            UpsertRequest(rel_path=bad_path, card_type="concept", body="# Bad\n")
+        )
+        assert rejected["ok"] is False
+        assert rejected["error_code"] == "invalid_path"
