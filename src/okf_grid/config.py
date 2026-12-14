@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from ruamel.yaml import YAML
+from ruamel.yaml import YAML, YAMLError
 
 DEFAULT_SHARED_PROJECTS: tuple[str, ...] = ("shared-history",)
 DEFAULT_RAW_TEXT_EXTENSIONS: tuple[str, ...] = (".md", ".txt", ".tres", ".gd", ".json")
@@ -205,4 +205,109 @@ def load_vault_config(vault_root: Path) -> VaultConfig:
         repo_roots=_parse_repo_roots(raw_cfg, root),
         external_validator_cmd=_parse_external_validator_cmd(raw_cfg),
         sync_ttl_sec=_parse_sync_ttl_sec(raw_cfg, 2.0),
+    )
+
+
+class VaultNotFoundError(ValueError):
+    """Raised when no vault root can be resolved from any discovery level."""
+
+
+def _default_user_config_path() -> Path:
+    """Return the per-user ``config.yaml`` path honouring ``XDG_CONFIG_HOME``."""
+
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return base / "okf-grid" / "config.yaml"
+
+
+def _read_user_default_vault(config_path: Path) -> Path | None:
+    """Read ``default_vault`` from the user config, or ``None`` when unset."""
+
+    if not config_path.is_file():
+        return None
+    try:
+        raw_text = config_path.read_text(encoding="utf-8").removeprefix("\ufeff")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(
+            f"cannot read okf-grid user config {config_path}: {exc}"
+        ) from exc
+
+    yaml = YAML(typ="safe")
+    yaml.allow_duplicate_keys = False
+    try:
+        data = yaml.load(raw_text)
+    except YAMLError as exc:
+        raise ValueError(
+            f"invalid YAML in okf-grid user config {config_path}: {exc}"
+        ) from exc
+
+    if data is None:
+        return None
+    if not isinstance(data, dict):
+        raise ValueError(  # noqa: TRY004 - contract requires ValueError here
+            f"okf-grid user config {config_path} must be a YAML mapping, "
+            f"got {type(data)!r}"
+        )
+    if data.get("default_vault") is None:
+        return None
+
+    value = data["default_vault"]
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(
+            f"default_vault in {config_path} must be a non-empty string, "
+            f"got {value!r}"
+        )
+
+    target = Path(value.strip()).expanduser().resolve()
+    if target.is_dir():
+        return target
+    raise VaultNotFoundError(
+        "Configured default_vault does not exist or is not a directory: "
+        f"{target} (from {config_path})"
+    )
+
+
+def resolve_vault_root(
+    explicit_kb: Path | None = None,
+    *,
+    cwd: Path | None = None,
+    user_config_path: Path | None = None,
+) -> Path:
+    """Resolve a vault root via the documented 5-level discovery order.
+
+    1. Explicit ``--kb`` (returned without an existence check).
+    2. ``OKF_GRID_KB`` (blank values count as unset).
+    3. Upward search for ``.okf-grid.yaml`` or ``wiki/index.md``.
+    4. ``default_vault`` in the user-level ``config.yaml``.
+    5. ``VaultNotFoundError``.
+    """
+
+    if explicit_kb is not None:
+        return Path(explicit_kb).expanduser().resolve()
+
+    env_val = os.environ.get("OKF_GRID_KB", "").strip()
+    if env_val:
+        return Path(env_val).expanduser().resolve()
+
+    start = (Path(cwd) if cwd is not None else Path.cwd()).expanduser().resolve()
+    if start.is_file():
+        start = start.parent
+    for candidate in [start, *start.parents]:
+        if (candidate / ".okf-grid.yaml").is_file() or (
+            candidate / "wiki" / "index.md"
+        ).is_file():
+            return candidate
+
+    cfg_path = (
+        Path(user_config_path).expanduser()
+        if user_config_path is not None
+        else _default_user_config_path()
+    )
+    discovered = _read_user_default_vault(cfg_path)
+    if discovered is not None:
+        return discovered
+
+    raise VaultNotFoundError(
+        "No okf-grid vault found (checked --kb, OKF_GRID_KB, parent "
+        f".okf-grid.yaml or wiki/index.md, and {cfg_path})."
     )
