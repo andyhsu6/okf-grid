@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from typing import Any
 
 from okf_grid.config import VaultConfig
 from okf_grid.embeddings import EmbeddingAdapter
-from okf_grid.okf_adapters import read_bundle_adapter
+from okf_grid.okf_adapters import OKFAdapter, read_bundle_adapter
 from okf_grid.schema_registry import normalize_alias
 from okf_grid.store import IndexStore
 from okf_grid.sync import SyncScheduler
@@ -17,6 +18,7 @@ _PIN_PRIMARY = 10.0
 _PIN_SHARED = 8.0
 _RRF_K = 60.0
 _PRIMARY_BOOST = 1.15
+_STALE_OR_DEPRECATED_FACTOR = 0.75
 _MAX_HOPS = 5
 
 
@@ -26,6 +28,19 @@ def _json_list(raw: Any) -> list[Any]:
     if not raw:
         return []
     return list(json.loads(raw))
+
+
+def is_stale_timestamp(
+    stale_after: Any, adapter: OKFAdapter, now_utc: datetime
+) -> bool:
+    """Return ``True`` when ``stale_after`` is a valid timestamp at or before ``now_utc``."""
+
+    if now_utc.tzinfo is None:
+        raise ValueError("now_utc must be timezone-aware")
+    if stale_after is None or stale_after == "":
+        return False
+    moment = adapter.parse_utc_timestamp(stale_after)
+    return moment is not None and now_utc.astimezone(UTC) >= moment
 
 
 class HybridSearcher:
@@ -52,9 +67,21 @@ class HybridSearcher:
         card_type: str | None = None,
         status: str | None = None,
         top_k: int = 10,
+        exclude_stale: bool = False,
+        *,
+        now_utc: datetime | None = None,
     ) -> dict[str, Any]:
         self.sync.ensure_synced()
         top_k = max(1, min(int(top_k), 50))
+
+        if now_utc is None:
+            now = datetime.now(UTC)
+        elif now_utc.tzinfo is None:
+            raise ValueError("now_utc must be timezone-aware")
+        else:
+            now = now_utc.astimezone(UTC)
+        adapter, _, _ = read_bundle_adapter(self.config.wiki_dir)
+        now_iso = adapter.format_utc_timestamp(now)
 
         projects_scope: list[str] | None = None
         if project is not None:
@@ -87,7 +114,12 @@ class HybridSearcher:
         conn = self.store.connect()
         try:
             scope_sql, scope_params = self._scope_sql(projects_scope)
-            filter_sql, filter_params = self._filter_sql(card_type, status)
+            filter_sql, filter_params = self._filter_sql(
+                card_type,
+                status,
+                exclude_stale=exclude_stale,
+                now_iso=now_iso,
+            )
 
             # 1. Exact-alias pin.
             alias_sql = (
@@ -152,8 +184,9 @@ class HybridSearcher:
             vector_hits: list[tuple[int, int]] = []
             if qvec is not None and self.store.vector_backend.enabled:
                 vec_used = True
+                vec_scan_limit = max(top_k * 6, 60) if exclude_stale else scan_limit
                 raw_hits = self.store.vector_backend.search_pages(
-                    conn, qvec, projects_scope, k=scan_limit
+                    conn, qvec, projects_scope, k=vec_scan_limit
                 )
                 vector_hits = [
                     (int(hit[0]), position)
@@ -178,21 +211,32 @@ class HybridSearcher:
                     continue
                 if status is not None and str(row["status"]) != status:
                     continue
+                if exclude_stale and is_stale_timestamp(
+                    row["stale_after"], adapter, now
+                ):
+                    continue
                 add_score(rowid, 1.0 / (_RRF_K + position), "vector")
 
-            ranked: list[tuple[float, str, int, Any]] = []
+            ranked: list[tuple[float, str, int, Any, bool]] = []
             for rowid, row in page_rows.items():
                 if rowid not in scores:
+                    continue
+                row_is_stale = is_stale_timestamp(row["stale_after"], adapter, now)
+                if exclude_stale and row_is_stale:
                     continue
                 score = scores[rowid]
                 if project is not None and str(row["project"]) == project:
                     score *= _PRIMARY_BOOST
-                ranked.append((score, str(row["id"]), rowid, row))
+                if row_is_stale or str(row["status"]) == "deprecated":
+                    score *= _STALE_OR_DEPRECATED_FACTOR
+                ranked.append((score, str(row["id"]), rowid, row, row_is_stale))
             ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
 
             items = [
-                self._compact_item(row, score, sources.get(rowid, set()))
-                for score, _page_id, rowid, row in ranked[:top_k]
+                self._compact_item(
+                    row, score, sources.get(rowid, set()), is_stale=row_is_stale
+                )
+                for score, _page_id, rowid, row, row_is_stale in ranked[:top_k]
             ]
         finally:
             conn.close()
@@ -290,7 +334,11 @@ class HybridSearcher:
 
     @staticmethod
     def _filter_sql(
-        card_type: str | None, status: str | None
+        card_type: str | None,
+        status: str | None,
+        *,
+        exclude_stale: bool = False,
+        now_iso: str | None = None,
     ) -> tuple[str, list[object]]:
         sql = ""
         params: list[object] = []
@@ -300,11 +348,27 @@ class HybridSearcher:
         if status is not None:
             sql += " AND pages.status = ?"
             params.append(status)
+        if exclude_stale:
+            sql += (
+                " AND NOT ("
+                "pages.stale_after IS NOT NULL"
+                " AND COALESCE("
+                "strftime('%Y-%m-%dT%H:%M:%SZ', pages.stale_after)"
+                " = pages.stale_after, 0)"
+                " AND pages.stale_after >= '0001-01-01T00:00:00Z'"
+                " AND pages.stale_after <= ?"
+                ")"
+            )
+            params.append(now_iso)
         return sql, params
 
     @staticmethod
     def _compact_item(
-        row: Any, score: float, source_set: set[str]
+        row: Any,
+        score: float,
+        source_set: set[str],
+        *,
+        is_stale: bool,
     ) -> dict[str, Any]:
         return {
             "id": row["id"],
@@ -317,6 +381,8 @@ class HybridSearcher:
             "trust_tier": row["trust_tier"],
             "tags": _json_list(row["tags_json"]),
             "aliases": _json_list(row["aliases_json"]),
+            "stale_after": row["stale_after"],
+            "is_stale": is_stale,
             "score": score,
             "match_sources": sorted(source_set),
         }
