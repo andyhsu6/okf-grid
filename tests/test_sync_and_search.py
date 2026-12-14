@@ -869,6 +869,7 @@ def test_search_wiki_stale_and_deprecated_single_demotion(tmp_path: Path) -> Non
     assert ranked["items"][0]["id"] == "stable"
     deprecated = next(item for item in ranked["items"] if item["id"] == "dep-fresh")
     assert deprecated["is_stale"] is False
+    assert deprecated["score"] == pytest.approx(fresh["score"] * 0.75)
 
 
 def test_search_wiki_exact_alias_with_exclude_stale_toggle(tmp_path: Path) -> None:
