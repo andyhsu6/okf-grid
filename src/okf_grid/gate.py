@@ -626,14 +626,17 @@ class WriteGate:
 
         if not isinstance(raw_path, str):
             return None, _reject("invalid_path", "rel_path must be a string")
-        rel_posix = raw_path.lstrip("/")
-        if not rel_posix:
+        stripped = raw_path.lstrip("/")
+        if not stripped:
             return None, _reject("invalid_path", "rel_path must not be empty")
-        if "\\" in rel_posix:
+        if "\\" in stripped:
             return None, _reject("invalid_path", f"rel_path must not contain backslashes: {raw_path!r}")
-        parts = PurePosixPath(rel_posix).parts
-        if ".." in parts:
-            return None, _reject("invalid_path", f"rel_path must not traverse upwards: {raw_path!r}")
+        raw_segments = stripped.split("/")
+        if "." in raw_segments or ".." in raw_segments:
+            return None, _reject("invalid_path", f"rel_path must not contain '.' or '..' segments: {raw_path!r}")
+        rel_posix = PurePosixPath(stripped).as_posix()
+        if not rel_posix or rel_posix == ".":
+            return None, _reject("invalid_path", "rel_path must not be empty")
         if PurePosixPath(rel_posix).suffix.lower() != ".md":
             return None, _reject("invalid_path", f"rel_path must end with .md: {raw_path!r}")
         if adapter.is_reserved_or_hidden(rel_posix):

@@ -7,7 +7,9 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from okf_grid.server import build_vault_runtime, create_mcp_server
 
@@ -198,3 +200,42 @@ def test_mcp_end_to_end_upsert_search_query_coverage_and_reindex_scopes(
     reindexed_wiki = _call(server, "wiki_reindex", {"scope": "wiki", "full": True})
     assert reindexed_wiki["scope"] == "wiki"
     assert "wiki" in reindexed_wiki
+
+
+def test_mcp_reindex_all_scopes_full_rebuild_and_invalid_scope(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    vault = _make_vault(tmp_path)
+    raw_dir = vault / "raw" / "demo"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    (raw_dir / "doc.txt").write_text("reindex scope coverage test\n", encoding="utf-8")
+
+    runtime = build_vault_runtime(vault)
+    server = create_mcp_server(vault, runtime)
+
+    rebuild_calls = 0
+    original_rebuild = runtime.sync.rebuild_all
+
+    def _spy_rebuild() -> Any:
+        nonlocal rebuild_calls
+        rebuild_calls += 1
+        return original_rebuild()
+
+    monkeypatch.setattr(runtime.sync, "rebuild_all", _spy_rebuild)
+
+    wiki_full = _call(server, "wiki_reindex", {"scope": "wiki", "full": True})
+    assert wiki_full["scope"] == "wiki"
+    assert rebuild_calls == 1
+
+    raw_vec = _call(server, "wiki_reindex", {"scope": "raw_vec"})
+    assert raw_vec["scope"] == "raw_vec"
+    assert raw_vec["raw"]["stage"] == "vec"
+
+    all_inc = _call(server, "wiki_reindex", {"scope": "all", "full": False})
+    assert all_inc["scope"] == "all"
+    assert "wiki" in all_inc and "raw" in all_inc
+    assert all_inc["raw"]["stage"] == "both"
+    assert rebuild_calls == 1
+
+    with pytest.raises(ToolError):
+        asyncio.run(server.call_tool("wiki_reindex", {"scope": "bogus"}))

@@ -7,7 +7,7 @@ import re
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -82,9 +82,17 @@ def _needs_root_prefix(value: str, source_path: Path, wiki_root: Path) -> bool:
     clean = urllib.parse.unquote(_strip_fragment_query(text))
     if not clean:
         return False
-    if (source_path.parent / clean).exists():
+    try:
+        wiki_resolved = wiki_root.resolve()
+        local_candidate = (source_path.parent / clean).resolve()
+        if local_candidate.is_relative_to(wiki_resolved) and local_candidate.exists():
+            return False
+        if ".." in PurePosixPath(clean).parts:
+            return False
+        root_candidate = (wiki_resolved / clean).resolve()
+    except (OSError, ValueError):
         return False
-    return (wiki_root / clean).exists()
+    return root_candidate.is_relative_to(wiki_resolved) and root_candidate.exists()
 
 
 def _normalize_concept(
@@ -180,7 +188,14 @@ def sign_page(
         if isinstance(generated, Mapping):
             gen_at = adapter.parse_utc_timestamp(generated.get("at"))
 
-        verified_dt = max(now_sec, gen_at.replace(microsecond=0)) if gen_at is not None else now_sec
+        if gen_at is not None:
+            gen_floor = gen_at.replace(microsecond=0)
+            gen_ceil = (
+                gen_floor + timedelta(seconds=1) if gen_at.microsecond > 0 else gen_floor
+            )
+            verified_dt = max(now_sec, gen_ceil)
+        else:
+            verified_dt = now_sec
 
         existing = doc.frontmatter.get("verified")
         if blank(existing):
