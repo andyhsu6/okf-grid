@@ -13,6 +13,7 @@ from ruamel.yaml import YAML, YAMLError
 DEFAULT_SHARED_PROJECTS: tuple[str, ...] = ("shared-history",)
 DEFAULT_RAW_TEXT_EXTENSIONS: tuple[str, ...] = (".md", ".txt", ".tres", ".gd", ".json")
 DEFAULT_EMBEDDING_MODEL_NAME = "paraphrase-multilingual-MiniLM-L12-v2"
+DEFAULT_VAULT_LAYOUT_VERSION = 1
 
 _INDEX_MODES = ("hybrid", "fts_only")
 
@@ -40,6 +41,7 @@ class VaultConfig:
     repo_roots: dict[str, Path] = field(default_factory=dict)
     external_validator_cmd: list[str] | None = None
     sync_ttl_sec: float = 2.0
+    vault_layout_version: int = DEFAULT_VAULT_LAYOUT_VERSION
 
 
 def _read_raw_config(config_path: Path) -> dict[str, Any]:
@@ -179,6 +181,21 @@ def _parse_sync_ttl_sec(raw_cfg: dict[str, Any], default: float = 2.0) -> float:
     return ttl
 
 
+def _parse_vault_layout_version(
+    raw_cfg: dict[str, Any], default: int = DEFAULT_VAULT_LAYOUT_VERSION
+) -> int:
+    if "vault_layout_version" not in raw_cfg or raw_cfg["vault_layout_version"] is None:
+        return default
+    value = raw_cfg["vault_layout_version"]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(
+            f"vault_layout_version must be an integer, got {type(value)!r}"
+        )
+    if value < 1:
+        raise ValueError(f"vault_layout_version must be >= 1, got {value!r}")
+    return value
+
+
 def load_vault_config(vault_root: Path) -> VaultConfig:
     """Load ``<vault_root>/.okf-grid.yaml`` and resolve the vault layout."""
 
@@ -205,6 +222,7 @@ def load_vault_config(vault_root: Path) -> VaultConfig:
         repo_roots=_parse_repo_roots(raw_cfg, root),
         external_validator_cmd=_parse_external_validator_cmd(raw_cfg),
         sync_ttl_sec=_parse_sync_ttl_sec(raw_cfg, 2.0),
+        vault_layout_version=_parse_vault_layout_version(raw_cfg),
     )
 
 

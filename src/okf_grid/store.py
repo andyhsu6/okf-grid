@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -721,6 +721,42 @@ class IndexStore:
             "limit": effective_limit,
             "offset": offset,
         }
+
+    def get_vault_overview(
+        self,
+        conn: sqlite3.Connection,
+        shared_projects: Sequence[str],
+        is_stale_fn: Callable[[Any], bool],
+    ) -> list[dict[str, Any]]:
+        shared_set = set(shared_projects)
+        projects: dict[str, dict[str, Any]] = {}
+        for row in conn.execute("SELECT project, type, stale_after FROM pages"):
+            project = str(row["project"])
+            entry = projects.setdefault(
+                project,
+                {
+                    "project": project,
+                    "is_shared": project in shared_set,
+                    "page_count": 0,
+                    "types": {},
+                    "stale_count": 0,
+                },
+            )
+            entry["page_count"] += 1
+            type_name = str(row["type"])
+            entry["types"][type_name] = entry["types"].get(type_name, 0) + 1
+            if is_stale_fn(row["stale_after"]):
+                entry["stale_count"] += 1
+
+        overview: list[dict[str, Any]] = []
+        for project in sorted(projects):
+            entry = projects[project]
+            entry["types"] = {
+                type_name: entry["types"][type_name]
+                for type_name in sorted(entry["types"])
+            }
+            overview.append(entry)
+        return overview
 
     def _validate_direction(self, sort_dir: str) -> str:
         if not isinstance(sort_dir, str):

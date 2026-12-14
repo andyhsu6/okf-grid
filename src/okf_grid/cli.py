@@ -13,7 +13,12 @@ from typing import Any
 import click
 
 from okf_grid import __version__
-from okf_grid.config import VaultNotFoundError, load_vault_config, resolve_vault_root
+from okf_grid.config import (
+    DEFAULT_VAULT_LAYOUT_VERSION,
+    VaultNotFoundError,
+    load_vault_config,
+    resolve_vault_root,
+)
 from okf_grid.ingest import IngestError, load_ingest_spec, run_ingest
 from okf_grid.lock import VaultLock
 from okf_grid.migrate import check_upstream_spec, migrate_bundle, sign_page
@@ -59,6 +64,8 @@ def _render_config_text(raw_dir_value: str | None) -> str:
     lines = [
         "# okf-grid vault configuration.",
         "# This file is safe to keep in version control; see the docs for all options.",
+        "",
+        f"vault_layout_version: {DEFAULT_VAULT_LAYOUT_VERSION}",
         "",
         "# Directory holding raw source documents.",
     ]

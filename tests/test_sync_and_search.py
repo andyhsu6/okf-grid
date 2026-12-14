@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pytest
 
 from okf_grid.config import load_vault_config
 from okf_grid.embeddings import NullEmbeddingAdapter
 from okf_grid.lock import VaultLock
+from okf_grid.okf_adapters import OKFv03Adapter
 from okf_grid.schema_registry import SchemaRegistry
-from okf_grid.search import HybridSearcher
+from okf_grid.search import HybridSearcher, is_stale_timestamp
 from okf_grid.store import IndexStore, PageRecord
 from okf_grid.sync import SyncReport, SyncScheduler
 from okf_grid.tokenizer import ThreadSafeTokenizer
@@ -304,6 +307,8 @@ def _seed_page(
     body: str,
     aliases: list[tuple[str, str]],
     embedding: np.ndarray,
+    status: str = "stable",
+    stale_after: str | None = None,
 ) -> None:
     record = PageRecord(
         id=page_id,
@@ -315,11 +320,11 @@ def _seed_page(
         title=title,
         description=f"{title} description",
         project=project,
-        status="stable",
+        status=status,
         superseded_by=None,
         trust_tier="human-reviewed",
         generated_at=None,
-        stale_after=None,
+        stale_after=stale_after,
         tags=["tag"],
         aliases=[alias for alias, _ in aliases],
         attrs={},
@@ -676,3 +681,293 @@ def test_sync_skips_vanished_file_without_yaml_error_and_bumps_aliases_version_o
     finally:
         conn.close()
     assert version_after > version_before
+
+
+def test_is_stale_timestamp_boundaries_and_invalid_inputs() -> None:
+    adapter = OKFv03Adapter()
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+
+    assert is_stale_timestamp("2025-12-31T23:59:59Z", adapter, now) is True
+    assert is_stale_timestamp("2026-01-01T00:00:00Z", adapter, now) is True
+    assert is_stale_timestamp("2026-01-01T00:00:01Z", adapter, now) is False
+    assert is_stale_timestamp("2020-02-29T00:00:00Z", adapter, now) is True
+
+    plus_eight = now.astimezone(timezone(timedelta(hours=8)))
+    assert is_stale_timestamp("2025-12-31T23:59:59Z", adapter, plus_eight) is True
+
+    for invalid in (
+        None,
+        "",
+        "bad-date",
+        "1234567890123456789Z",
+        "2020-02-30T00:00:00Z",
+        "2020-13-01T00:00:00Z",
+    ):
+        assert is_stale_timestamp(invalid, adapter, now) is False
+
+    naive = datetime(2026, 1, 1)
+    with pytest.raises(ValueError):
+        is_stale_timestamp("2025-01-01T00:00:00Z", adapter, naive)
+    with pytest.raises(ValueError):
+        is_stale_timestamp(None, adapter, naive)
+
+
+def test_search_wiki_exclude_stale_pushdown_prevents_truncation(tmp_path: Path) -> None:
+    config = load_vault_config(tmp_path)
+    store = IndexStore(tmp_path / "index.db", enable_vectors=False)
+    store.init_schema("null", 0, "")
+
+    conn = store.connect()
+    try:
+        for index in range(45):
+            _seed_page(
+                store,
+                conn,
+                page_id=f"expired-{index}",
+                rel_path=f"demo/expired-{index}.md",
+                project="demo",
+                title=f"Expired {index}",
+                body="needle",
+                aliases=[],
+                embedding=None,
+                stale_after="2020-01-01T00:00:00Z",
+            )
+        filler = " ".join(f"filler{index}" for index in range(80))
+        for index in range(2):
+            _seed_page(
+                store,
+                conn,
+                page_id=f"valid-{index}",
+                rel_path=f"demo/valid-{index}.md",
+                project="demo",
+                title=f"Valid {index}",
+                body=f"needle {filler}",
+                aliases=[],
+                embedding=None,
+            )
+        for index, bad_stale in enumerate(
+            (
+                "1234567890123456789Z",
+                "2020-02-30T00:00:00Z",
+                "2020-13-01T00:00:00Z",
+            )
+        ):
+            _seed_page(
+                store,
+                conn,
+                page_id=f"invalid-{index}",
+                rel_path=f"demo/invalid-{index}.md",
+                project="demo",
+                title=f"Invalid {index}",
+                body=f"needle {filler}",
+                aliases=[],
+                embedding=None,
+                stale_after=bad_stale,
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    searcher = HybridSearcher(
+        config, store, _StubSync(), ThreadSafeTokenizer(), NullEmbeddingAdapter()
+    )
+
+    result = searcher.search_wiki("needle", top_k=5, exclude_stale=True)
+    ids = {item["id"] for item in result["items"]}
+    assert result["total"] == 5
+    assert ids == {
+        "valid-0",
+        "valid-1",
+        "invalid-0",
+        "invalid-1",
+        "invalid-2",
+    }
+    assert all(item["is_stale"] is False for item in result["items"])
+
+
+def test_search_wiki_stale_and_deprecated_single_demotion(tmp_path: Path) -> None:
+    config = load_vault_config(tmp_path)
+    store = IndexStore(tmp_path / "index.db", enable_vectors=False)
+    store.init_schema("null", 0, "")
+
+    conn = store.connect()
+    try:
+        _seed_page(
+            store,
+            conn,
+            page_id="fresh",
+            rel_path="proj/fresh.md",
+            project="proj",
+            title="Fresh",
+            body="uniquefresh",
+            aliases=[],
+            embedding=None,
+        )
+        _seed_page(
+            store,
+            conn,
+            page_id="stale",
+            rel_path="proj/stale.md",
+            project="proj",
+            title="Stale",
+            body="uniquestale",
+            aliases=[],
+            embedding=None,
+            stale_after="2020-01-01T00:00:00Z",
+        )
+        _seed_page(
+            store,
+            conn,
+            page_id="dep-stale",
+            rel_path="proj/dep-stale.md",
+            project="proj",
+            title="Deprecated Stale",
+            body="uniquedep",
+            aliases=[],
+            embedding=None,
+            status="deprecated",
+            stale_after="2020-01-01T00:00:00Z",
+        )
+        _seed_page(
+            store,
+            conn,
+            page_id="dep-fresh",
+            rel_path="proj/dep-fresh.md",
+            project="proj",
+            title="Deprecated Fresh",
+            body="sharedkw",
+            aliases=[],
+            embedding=None,
+            status="deprecated",
+        )
+        _seed_page(
+            store,
+            conn,
+            page_id="stable",
+            rel_path="proj/stable.md",
+            project="proj",
+            title="Stable",
+            body="sharedkw " + " ".join(f"filler{index}" for index in range(60)),
+            aliases=[],
+            embedding=None,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    searcher = HybridSearcher(
+        config, store, _StubSync(), ThreadSafeTokenizer(), NullEmbeddingAdapter()
+    )
+
+    fresh = searcher.search_wiki("uniquefresh")["items"][0]
+    stale = searcher.search_wiki("uniquestale")["items"][0]
+    dep_stale = searcher.search_wiki("uniquedep")["items"][0]
+    assert stale["score"] == pytest.approx(fresh["score"] * 0.75)
+    assert dep_stale["score"] == pytest.approx(stale["score"])
+
+    ranked = searcher.search_wiki("sharedkw", exclude_stale=True)
+    assert ranked["items"][0]["id"] == "stable"
+    deprecated = next(item for item in ranked["items"] if item["id"] == "dep-fresh")
+    assert deprecated["is_stale"] is False
+    assert deprecated["score"] == pytest.approx(fresh["score"] * 0.75)
+
+
+def test_search_wiki_exact_alias_with_exclude_stale_toggle(tmp_path: Path) -> None:
+    config = load_vault_config(tmp_path)
+    store = IndexStore(tmp_path / "index.db", enable_vectors=False)
+    store.init_schema("null", 0, "")
+
+    conn = store.connect()
+    try:
+        _seed_page(
+            store,
+            conn,
+            page_id="stale-alias",
+            rel_path="proj/stale-alias.md",
+            project="proj",
+            title="Stale Alias",
+            body="ordinary content",
+            aliases=[("stalecmd", "x-kb-aliases")],
+            embedding=None,
+            stale_after="2020-01-01T00:00:00Z",
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    searcher = HybridSearcher(
+        config, store, _StubSync(), ThreadSafeTokenizer(), NullEmbeddingAdapter()
+    )
+
+    included = searcher.search_wiki("stalecmd", exclude_stale=False)
+    assert included["total"] == 1
+    assert included["items"][0]["is_stale"] is True
+    assert "alias" in included["items"][0]["match_sources"]
+
+    excluded = searcher.search_wiki("stalecmd", exclude_stale=True)
+    assert excluded["total"] == 0
+
+
+def test_search_wiki_exclude_stale_filters_vector_hits_and_unnormalized_dates(
+    tmp_path: Path,
+) -> None:
+    config = load_vault_config(tmp_path)
+    embeddings = _FixedEmbeddings()
+    store = IndexStore(tmp_path / "index.db", vector_dim=embeddings.dim)
+    store.init_schema(embeddings.model_id, embeddings.dim, embeddings.model_sha256)
+
+    conn = store.connect()
+    try:
+        _seed_page(
+            store,
+            conn,
+            page_id="valid-vec",
+            rel_path="demo/valid-vec.md",
+            project="demo",
+            title="Valid Vector",
+            body="alpha valid",
+            aliases=[],
+            embedding=_unit([1.0, 0.0, 0.0, 0.0]),
+        )
+        _seed_page(
+            store,
+            conn,
+            page_id="expired-vec",
+            rel_path="demo/expired-vec.md",
+            project="demo",
+            title="Expired Vector",
+            body="alpha expired",
+            aliases=[],
+            embedding=_unit([1.0, 0.0, 0.0, 0.0]),
+            stale_after="2020-01-01T00:00:00Z",
+        )
+        _seed_page(
+            store,
+            conn,
+            page_id="unnormalized-vec",
+            rel_path="demo/unnormalized-vec.md",
+            project="demo",
+            title="Unnormalized Vector",
+            body="alpha unnormalized",
+            aliases=[],
+            embedding=_unit([1.0, 0.0, 0.0, 0.0]),
+            stale_after="2020-01-01",
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    searcher = HybridSearcher(
+        config, store, _StubSync(), ThreadSafeTokenizer(), embeddings
+    )
+
+    everything = searcher.search_wiki("zzznomatch", exclude_stale=False)
+    assert any(item["is_stale"] is True for item in everything["items"])
+
+    filtered = searcher.search_wiki("zzznomatch", exclude_stale=True)
+    assert filtered["total"] >= 1
+    assert all(item["is_stale"] is False for item in filtered["items"])
+    assert all(
+        item["id"] not in {"expired-vec", "unnormalized-vec"}
+        for item in filtered["items"]
+    )

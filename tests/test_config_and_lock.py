@@ -38,6 +38,7 @@ def test_load_defaults_and_env_override(tmp_path: Path, monkeypatch: pytest.Monk
     assert cfg.repo_roots == {}
     assert cfg.external_validator_cmd is None
     assert cfg.sync_ttl_sec == 2.0
+    assert cfg.vault_layout_version == 1
 
 
 def test_load_yaml_external_raw_dir_shared_projects_and_repo_roots(
@@ -160,3 +161,35 @@ def test_vault_lock_excludes_concurrent_threads(tmp_path: Path) -> None:
     assert max_in_critical == 1
     assert counter == 2 * iterations
     assert (tmp_path / ".index").is_dir()
+
+
+def test_load_yaml_vault_layout_version_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OKF_GRID_EMBEDDING_MODEL_DIR", raising=False)
+    config_path = tmp_path / ".okf-grid.yaml"
+
+    # Missing key falls back to the default anchor.
+    config_path.write_text("raw_dir: raw\n", encoding="utf-8")
+    assert load_vault_config(tmp_path).vault_layout_version == 1
+
+    # Explicit null also falls back to the default.
+    config_path.write_text("vault_layout_version: null\n", encoding="utf-8")
+    assert load_vault_config(tmp_path).vault_layout_version == 1
+
+    config_path.write_text("vault_layout_version: 2\n", encoding="utf-8")
+    assert load_vault_config(tmp_path).vault_layout_version == 2
+
+    for bad_type_yaml in (
+        "vault_layout_version: true\n",
+        'vault_layout_version: "1"\n',
+        "vault_layout_version: 1.5\n",
+    ):
+        config_path.write_text(bad_type_yaml, encoding="utf-8")
+        with pytest.raises(TypeError):
+            load_vault_config(tmp_path)
+
+    for bad_value_yaml in ("vault_layout_version: 0\n", "vault_layout_version: -1\n"):
+        config_path.write_text(bad_value_yaml, encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_vault_config(tmp_path)
