@@ -7,16 +7,33 @@ Parsing is strict: anything ambiguous is rejected before touching the vault.
 
 from __future__ import annotations
 
+import fnmatch
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from ruamel.yaml import YAML, YAMLError
+
+from okf_grid.yaml_io import atomic_write_text
+
+if TYPE_CHECKING:
+    from okf_grid.server import VaultRuntime
 
 _INDEX_MODES: tuple[str, ...] = ("auto", "raw_fts", "both", "none")
 _SORT_MODES: tuple[str, ...] = ("natural", "lexicographic")
 _RESERVED_NAMES = frozenset({"manifest.json"})
 _BAD_NAME_CHARS = ("/", "\\", "\x00")
+_MAX_INDEX_BATCHES = 10_000
+_GLOB_CHARS = "*?["
+_NATURAL_SPLIT = re.compile(r"(\d+)")
 
 
 class IngestError(ValueError):
@@ -425,4 +442,612 @@ def load_ingest_spec(spec_path: Path) -> IngestSpec:
         exclude=_parse_exclude(data),
         assembler=_parse_assembler(data.get("assembler")),
         indexing=_parse_indexing(data.get("indexing")),
+    )
+
+
+@dataclass(frozen=True)
+class IndexingSummary:
+    """Outcome of the two-stage indexing pass."""
+
+    mode: Literal["raw_fts", "both", "none"]
+    batches: int
+    manifest_registered: int
+    fts_indexed: int
+    vec_indexed: int
+    vec_skipped_disabled: bool
+
+
+@dataclass(frozen=True)
+class IngestReport:
+    """Machine-readable summary of one ingest run (``dataclasses.asdict``-safe)."""
+
+    spec_path: str
+    vault_root: str
+    target_dir: str
+    dry_run: bool
+    items_matched: int
+    files_created: int
+    files_skipped_existing: int
+    files_skipped_empty: int
+    missing_items: list[str]
+    total_chars: int
+    indexing: IndexingSummary
+
+
+@dataclass
+class _Counters:
+    files_created: int = 0
+    files_skipped_existing: int = 0
+    files_skipped_empty: int = 0
+    total_chars: int = 0
+
+
+# ------------------------------------------------------------- path safety
+def _assert_within(path: Path, root_resolved: Path, label: str) -> Path:
+    resolved = path.resolve()
+    if not resolved.is_relative_to(root_resolved):
+        raise IngestError(f"{label} escapes the source root: {path}")
+    return resolved
+
+
+def _assert_safe_target(target_path: Path, raw_dir: Path) -> None:
+    """Reject symlinked targets and any ancestor escaping ``raw_dir``."""
+
+    raw_resolved = raw_dir.resolve()
+    if target_path.is_symlink():
+        raise IngestError(f"refusing to write through symlink: {target_path}")
+
+    current = raw_dir
+    for part in target_path.relative_to(raw_dir).parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            raise IngestError(f"target directory is a symlink: {current}")
+        if current.exists() and not current.resolve().is_relative_to(raw_resolved):
+            raise IngestError(f"target directory escapes the raw directory: {current}")
+
+    if not target_path.resolve().is_relative_to(raw_resolved):
+        raise IngestError(f"target path escapes the raw directory: {target_path}")
+
+
+def _validate_output_name(name: str) -> None:
+    if (
+        not name
+        or name in (".", "..")
+        or name.startswith(".")
+        or any(char in name for char in _BAD_NAME_CHARS)
+    ):
+        raise IngestError(f"unsafe output name derived from source entry: {name!r}")
+
+
+# --------------------------------------------------------------- scanning
+def _natural_sort_key(rel_posix: str) -> tuple[tuple[tuple[int, object], ...], ...]:
+    """Type-tagged natural key: digits sort as ``(0, int)``, text as ``(1, str)``."""
+
+    key: list[tuple[tuple[int, object], ...]] = []
+    for segment in rel_posix.split("/"):
+        tokens = _NATURAL_SPLIT.split(segment)
+        key.append(
+            tuple((0, int(token)) if token.isdigit() else (1, token) for token in tokens)
+        )
+    return tuple(key)
+
+
+def _is_excluded(name: str, patterns: tuple[str, ...]) -> bool:
+    return any(
+        name == pattern or fnmatch.fnmatch(name, pattern) for pattern in patterns
+    )
+
+
+def _iter_first_level(scan_root: Path) -> list[Path]:
+    root_resolved = scan_root.resolve()
+    entries: list[Path] = []
+    for entry in sorted(scan_root.iterdir(), key=lambda item: item.name):
+        if entry.name.startswith("."):
+            continue
+        _assert_within(entry, root_resolved, f"source entry {entry.name!r}")
+        entries.append(entry)
+    return entries
+
+
+def _match_entries(
+    spec: IngestSpec, scan_root: Path
+) -> tuple[list[Path], list[str]]:
+    entries = _iter_first_level(scan_root)
+    wants_dirs = isinstance(spec.assembler, MergeSubdirsToMdAssembler)
+    matched: list[Path] = []
+    missing: list[str] = []
+
+    for pattern in spec.items:
+        if any(char in pattern for char in _GLOB_CHARS):
+            for entry in entries:
+                if fnmatch.fnmatch(entry.name, pattern) and (
+                    not wants_dirs or entry.is_dir()
+                ):
+                    matched.append(entry)
+            continue
+        hit = next(
+            (
+                entry
+                for entry in entries
+                if entry.name == pattern and (not wants_dirs or entry.is_dir())
+            ),
+            None,
+        )
+        if hit is None:
+            missing.append(pattern)
+        else:
+            matched.append(hit)
+
+    selected: list[Path] = []
+    seen: set[str] = set()
+    for entry in matched:
+        if entry.name in seen or _is_excluded(entry.name, spec.exclude):
+            continue
+        seen.add(entry.name)
+        selected.append(entry)
+    return selected, list(dict.fromkeys(missing))
+
+
+def _read_text(path: Path) -> str:
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise IngestError(f"cannot read {path}: {exc}") from exc
+    return raw.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _first_nonempty_line(path: Path) -> str | None:
+    for line in _read_text(path).split("\n"):
+        if line.strip():
+            return line.strip()
+    return None
+
+
+def _chapter_title(rel_posix: str, file_pattern: str) -> str:
+    pieces = list(PurePosixPath(rel_posix).parts)
+    if not pieces:
+        return rel_posix
+    if (
+        len(pieces) > 1
+        and not any(char in file_pattern for char in _GLOB_CHARS)
+        and pieces[-1] == file_pattern
+    ):
+        pieces = pieces[:-1]
+    else:
+        pieces[-1] = PurePosixPath(pieces[-1]).stem
+    return " / ".join(pieces)
+
+
+def _walk_files(
+    entry: Path, root_resolved: Path
+) -> Iterator[tuple[str, Path]]:
+    """Yield ``(rel_posix, path)`` for non-hidden files below ``entry``."""
+
+    if entry.is_file():
+        _assert_within(entry, root_resolved, f"source file {entry.name!r}")
+        yield entry.name, entry
+        return
+
+    for dirpath, dirnames, filenames in os.walk(entry, followlinks=False):
+        dirnames[:] = sorted(name for name in dirnames if not name.startswith("."))
+        for dirname in dirnames:
+            _assert_within(
+                Path(dirpath) / dirname,
+                root_resolved,
+                f"source directory {dirname!r}",
+            )
+        for filename in sorted(filenames):
+            if filename.startswith("."):
+                continue
+            path = Path(dirpath) / filename
+            _assert_within(path, root_resolved, f"source file {filename!r}")
+            yield path.relative_to(entry).as_posix(), path
+
+
+# --------------------------------------------------------------- assemblers
+def _merge_entry(
+    entry: Path,
+    *,
+    spec: IngestSpec,
+    assembler: MergeSubdirsToMdAssembler,
+    raw_dir: Path,
+    target_dir: Path,
+    scan_root_resolved: Path,
+    manifest_files: set[str],
+    counters: _Counters,
+    dry_run: bool,
+) -> None:
+    _validate_output_name(entry.name)
+    target_path = target_dir / f"{entry.name}.md"
+    _assert_safe_target(target_path, raw_dir)
+    if target_path.exists() or target_path.relative_to(raw_dir).as_posix() in manifest_files:
+        counters.files_skipped_existing += 1
+        return
+
+    candidates: list[tuple[str, Path]] = []
+    for rel_posix, path in _walk_files(entry, scan_root_resolved):
+        if any(fnmatch.fnmatch(path.name, pat) for pat in assembler.ignore_files):
+            continue
+        if assembler.metadata_file is not None and path.name == assembler.metadata_file:
+            continue
+        candidates.append((rel_posix, path))
+
+    selected = [
+        item for item in candidates if fnmatch.fnmatch(item[1].name, assembler.file_pattern)
+    ]
+    if not selected and assembler.fallback_pattern is not None:
+        selected = [
+            item
+            for item in candidates
+            if fnmatch.fnmatch(item[1].name, assembler.fallback_pattern)
+        ]
+
+    if assembler.sort == "natural":
+        selected.sort(key=lambda item: _natural_sort_key(item[0]))
+    else:
+        selected.sort(key=lambda item: item[0])
+
+    header: list[str] = [f"# {entry.name}"]
+    if assembler.header_source_label:
+        header.append(f"- **Source**: {assembler.header_source_label}")
+    if assembler.metadata_file is not None:
+        metadata_path = entry / assembler.metadata_file
+        if metadata_path.is_file():
+            _assert_within(
+                metadata_path, scan_root_resolved, "metadata file"
+            )
+            first_line = _first_nonempty_line(metadata_path)
+            if first_line:
+                header.append(f"- **Metadata**: {first_line}")
+
+    chapters: list[tuple[str, str]] = []
+    for rel_posix, path in selected:
+        text = _read_text(path)
+        if not text.strip():
+            continue
+        chapters.append((_chapter_title(rel_posix, assembler.file_pattern), text.strip()))
+
+    if not chapters:
+        counters.files_skipped_empty += 1
+        return
+
+    blocks = ["\n".join(header)]
+    heading = "#" * assembler.heading_level
+    for title, text in chapters:
+        blocks.append(f"{heading} {title}\n\n{text}")
+    document = "\n\n".join(blocks) + "\n"
+
+    counters.total_chars += len(document)
+    if dry_run:
+        return
+    atomic_write_text(target_path, document)
+    counters.files_created += 1
+
+
+def _copy_eligible(path: Path, assembler: CopyAsIsAssembler) -> bool:
+    if any(fnmatch.fnmatch(path.name, pat) for pat in assembler.ignore_files):
+        return False
+    return path.suffix.lower() in assembler.extensions
+
+
+def _collect_copy_pairs(
+    entry: Path, assembler: CopyAsIsAssembler, root_resolved: Path
+) -> list[tuple[Path, str]]:
+    if entry.is_file():
+        return [(entry, entry.name)] if _copy_eligible(entry, assembler) else []
+
+    pairs: list[tuple[Path, str]] = []
+    for rel_posix, path in _walk_files(entry, root_resolved):
+        if not _copy_eligible(path, assembler):
+            continue
+        if assembler.preserve_tree:
+            pairs.append((path, f"{entry.name}/{rel_posix}"))
+        else:
+            pairs.append((path, path.name))
+    pairs.sort(key=lambda item: item[1])
+    return pairs
+
+
+def _copy_entry(
+    entry: Path,
+    pairs: list[tuple[Path, str]],
+    *,
+    raw_dir: Path,
+    target_dir: Path,
+    manifest_files: set[str],
+    counters: _Counters,
+    dry_run: bool,
+) -> None:
+    for source_path, out_rel in pairs:
+        target_path = target_dir.joinpath(*PurePosixPath(out_rel).parts)
+        _assert_safe_target(target_path, raw_dir)
+        if (
+            target_path.exists()
+            or target_path.relative_to(raw_dir).as_posix() in manifest_files
+        ):
+            counters.files_skipped_existing += 1
+            continue
+        text = _read_text(source_path)
+        if not text.strip():
+            counters.files_skipped_empty += 1
+            continue
+        counters.total_chars += len(text)
+        if dry_run:
+            continue
+        atomic_write_text(target_path, text)
+        counters.files_created += 1
+
+
+# ------------------------------------------------------------------ sources
+def _git(args: list[str], *, label: str) -> None:
+    completed = subprocess.run(args, capture_output=True, text=True, check=False)
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()[:500]
+        raise IngestError(
+            f"{label} failed (exit {completed.returncode}): {detail}"
+        )
+
+
+def _clone_sparse(source: GitSparseSource, spec: IngestSpec, tmp_repo: Path) -> None:
+    if shutil.which("git") is None:
+        raise IngestError("git executable not found on PATH")
+
+    has_glob = any(any(char in pat for char in _GLOB_CHARS) for pat in spec.items)
+    narrow_to_subdirs = (
+        isinstance(spec.assembler, MergeSubdirsToMdAssembler) and not has_glob
+    )
+    # Cone-mode sparse checkout rejects single files and mangles ``.``; only use
+    # it when we genuinely narrow the tree to directories.
+    use_sparse = narrow_to_subdirs or source.root_path != "."
+
+    clone_args = ["git", "clone", "--depth", "1", "--filter=blob:none"]
+    if use_sparse:
+        clone_args.append("--sparse")
+    if source.ref is not None:
+        clone_args.extend(["--branch", source.ref])
+    clone_args.extend(["--", source.repo, str(tmp_repo)])
+    _git(clone_args, label="git clone")
+
+    if not use_sparse:
+        return
+
+    if narrow_to_subdirs:
+        sparse_paths = [
+            item if source.root_path == "." else f"{source.root_path}/{item}"
+            for item in spec.items
+        ]
+    else:
+        sparse_paths = [source.root_path]
+    _git(
+        ["git", "-C", str(tmp_repo), "sparse-checkout", "set", "--", *sparse_paths],
+        label="git sparse-checkout",
+    )
+
+
+@contextmanager
+def _open_scan_root(spec: IngestSpec) -> Iterator[Path]:
+    if isinstance(spec.source, LocalDirSource):
+        if not spec.source.path.is_dir():
+            raise IngestError(
+                f"source.path is not a directory: {spec.source.path}"
+            )
+        yield spec.source.path.resolve()
+        return
+
+    source = spec.source
+    with tempfile.TemporaryDirectory(prefix="okf-grid-ingest-") as tmp:
+        tmp_repo = Path(tmp) / "repo"
+        _clone_sparse(source, spec, tmp_repo)
+        scan_root = tmp_repo if source.root_path == "." else tmp_repo / source.root_path
+        if not scan_root.is_dir() or not scan_root.resolve().is_relative_to(
+            tmp_repo.resolve()
+        ):
+            raise IngestError(f"source.root_path is outside the clone: {source.root_path}")
+        yield scan_root.resolve()
+
+
+# ----------------------------------------------------------------- manifest
+def _read_manifest_files(manifest_path: Path) -> set[str]:
+    if not manifest_path.exists():
+        return set()
+    try:
+        raw_text = manifest_path.read_text(encoding="utf-8").removeprefix("\ufeff")
+        data = json.loads(raw_text)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise IngestError(
+            f"Cannot parse raw manifest {manifest_path}: {exc}"
+        ) from exc
+    if not isinstance(data, dict):
+        raise IngestError(f"raw manifest {manifest_path} must be a JSON object")
+    files = data.get("files")
+    if files is not None and not isinstance(files, dict):
+        raise IngestError(
+            f"raw manifest {manifest_path} 'files' must be a JSON object"
+        )
+    return set((files or {}).keys())
+
+
+# ----------------------------------------------------------------- indexing
+def _effective_mode(runtime: VaultRuntime, spec: IngestSpec) -> str:
+    if spec.indexing.mode != "auto":
+        return spec.indexing.mode
+    if runtime.config.raw_index_mode.get(spec.project, "hybrid") == "fts_only":
+        return "raw_fts"
+    return "both"
+
+
+def _index_new_documents(
+    runtime: VaultRuntime,
+    spec: IngestSpec,
+    *,
+    batch_size: int,
+    progress_cb: Callable[[str], None] | None,
+) -> IndexingSummary:
+    mode = _effective_mode(runtime, spec)
+    batches = 0
+    manifest_registered = 0
+    fts_indexed = 0
+    vec_indexed = 0
+
+    stage = 0
+    while True:
+        stage += 1
+        if stage > _MAX_INDEX_BATCHES:
+            raise IngestError("exceeded the maximum number of FTS indexing batches")
+        result = runtime.raw_indexer.reindex_raw(stage="fts", max_files=batch_size)
+        batch_manifest = int(result.get("manifest_registered", 0))
+        batch_fts = int(result.get("fts_indexed", 0))
+        manifest_registered += batch_manifest
+        fts_indexed += batch_fts
+        if batch_fts > 0 or batch_manifest > 0:
+            batches += 1
+            if progress_cb is not None:
+                progress_cb(
+                    f"fts batch {batches}: indexed={batch_fts} "
+                    f"registered={batch_manifest} total={fts_indexed}"
+                )
+        if batch_fts == 0:
+            break
+
+    if mode == "both":
+        if not (runtime.embeddings.enabled and runtime.store.vector_backend.enabled):
+            return IndexingSummary(
+                mode="both",
+                batches=batches,
+                manifest_registered=manifest_registered,
+                fts_indexed=fts_indexed,
+                vec_indexed=0,
+                vec_skipped_disabled=True,
+            )
+        stage = 0
+        while True:
+            stage += 1
+            if stage > _MAX_INDEX_BATCHES:
+                raise IngestError("exceeded the maximum number of vector indexing batches")
+            result = runtime.raw_indexer.reindex_raw(stage="vec", max_files=batch_size)
+            batch_vec = int(result.get("vec_indexed", 0))
+            vec_indexed += batch_vec
+            if batch_vec > 0:
+                batches += 1
+                if progress_cb is not None:
+                    progress_cb(f"vec batch {batches}: indexed={batch_vec} total={vec_indexed}")
+            if batch_vec == 0:
+                break
+
+    return IndexingSummary(
+        mode=mode,
+        batches=batches,
+        manifest_registered=manifest_registered,
+        fts_indexed=fts_indexed,
+        vec_indexed=vec_indexed,
+        vec_skipped_disabled=False,
+    )
+
+
+def _format_spec_path(spec: IngestSpec, vault_root: Path) -> str:
+    resolved = spec.spec_path.resolve()
+    root = Path(vault_root).resolve()
+    if resolved.is_relative_to(root):
+        return resolved.relative_to(root).as_posix()
+    return str(spec.spec_path)
+
+
+# --------------------------------------------------------------------- entry
+def run_ingest(
+    runtime: VaultRuntime,
+    spec: IngestSpec,
+    *,
+    dry_run: bool = False,
+    batch_size_override: int | None = None,
+    no_reindex: bool = False,
+    progress_cb: Callable[[str], None] | None = None,
+) -> IngestReport:
+    """Materialise ``spec`` into ``config.raw_dir`` and optionally index it."""
+
+    batch_size = (
+        spec.indexing.batch_size if batch_size_override is None else batch_size_override
+    )
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise IngestError(f"batch_size must be an integer >= 1, got {batch_size!r}")
+
+    raw_dir = runtime.config.raw_dir
+    manifest_files = _read_manifest_files(raw_dir / "manifest.json")
+    target_rel_dir = (
+        PurePosixPath(spec.project).as_posix()
+        if spec.subdir is None
+        else PurePosixPath(spec.project, spec.subdir).as_posix()
+    )
+    target_dir = raw_dir.joinpath(*PurePosixPath(target_rel_dir).parts)
+    counters = _Counters()
+
+    with _open_scan_root(spec) as scan_root:
+        scan_root_resolved = scan_root.resolve()
+        matched, missing = _match_entries(spec, scan_root)
+
+        if isinstance(spec.assembler, MergeSubdirsToMdAssembler):
+            for entry in matched:
+                _merge_entry(
+                    entry,
+                    spec=spec,
+                    assembler=spec.assembler,
+                    raw_dir=raw_dir,
+                    target_dir=target_dir,
+                    scan_root_resolved=scan_root_resolved,
+                    manifest_files=manifest_files,
+                    counters=counters,
+                    dry_run=dry_run,
+                )
+        else:
+            assembler = spec.assembler
+            collected: list[tuple[Path, list[tuple[Path, str]]]] = [
+                (entry, _collect_copy_pairs(entry, assembler, scan_root_resolved))
+                for entry in matched
+            ]
+            out_rels = [out for _, pairs in collected for _, out in pairs]
+            duplicates = sorted({out for out in out_rels if out_rels.count(out) > 1})
+            if duplicates:
+                raise IngestError(
+                    "copy_as_is produced conflicting target files: "
+                    + ", ".join(duplicates)
+                )
+            for entry, pairs in collected:
+                _copy_entry(
+                    entry,
+                    pairs,
+                    raw_dir=raw_dir,
+                    target_dir=target_dir,
+                    manifest_files=manifest_files,
+                    counters=counters,
+                    dry_run=dry_run,
+                )
+
+    if dry_run or no_reindex or spec.indexing.mode == "none":
+        indexing = IndexingSummary(
+            mode="none",
+            batches=0,
+            manifest_registered=0,
+            fts_indexed=0,
+            vec_indexed=0,
+            vec_skipped_disabled=False,
+        )
+    else:
+        indexing = _index_new_documents(
+            runtime,
+            spec,
+            batch_size=batch_size,
+            progress_cb=progress_cb,
+        )
+
+    return IngestReport(
+        spec_path=_format_spec_path(spec, runtime.config.vault_root),
+        vault_root=str(runtime.config.vault_root),
+        target_dir=target_rel_dir,
+        dry_run=dry_run,
+        items_matched=len(matched),
+        files_created=counters.files_created,
+        files_skipped_existing=counters.files_skipped_existing,
+        files_skipped_empty=counters.files_skipped_empty,
+        missing_items=missing,
+        total_chars=counters.total_chars,
+        indexing=indexing,
     )
