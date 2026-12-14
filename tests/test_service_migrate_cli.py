@@ -74,9 +74,12 @@ def test_cli_init_creates_gitignored_raw_and_strict_valid_wiki_root(tmp_path: Pa
     assert ".index/" in gitignore_lines
     assert "raw/" in gitignore_lines
     assert (vault / ".okf-grid.yaml").is_file()
+    config_text = (vault / ".okf-grid.yaml").read_text(encoding="utf-8")
+    assert "vault_layout_version: 1" in config_text
 
     config = load_vault_config(vault)
     assert config.raw_dir == (vault / "raw").resolve()
+    assert config.vault_layout_version == 1
 
     index_text = (vault / "wiki" / "index.md").read_text(encoding="utf-8")
     assert 'okf_version: "0.3"' in index_text
