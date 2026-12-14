@@ -82,6 +82,64 @@ okf-grid sign "wiki/shared-lore/figures/lin-su.md" --kb my-vault
 okf-grid migrate --to 0.3 --kb my-vault
 ```
 
+`--kb` is optional: when omitted, the vault root is discovered in this order:
+
+1. the explicit `--kb <path>` argument
+2. the `OKF_GRID_KB` environment variable (blank values are ignored)
+3. the nearest parent directory containing `.okf-grid.yaml` or `wiki/index.md`
+4. `default_vault` in `~/.config/okf-grid/config.yaml` (honours `XDG_CONFIG_HOME`)
+5. otherwise the command fails with a clear error listing what was checked
+
+Any vault-scoped command can therefore run from a nested directory without
+repeating the vault path. `service status` and `service uninstall` never need a
+vault, so they keep working from any working directory.
+
+### Importing an external corpus (`okf-grid ingest`)
+
+`ingest` pulls material from a Git repository or a local directory, assembles it
+into `raw/` documents, and indexes the result in batches. It is CLI-only and is
+never exposed as an MCP tool.
+
+```bash
+okf-grid ingest corpora/example.yaml --dry-run        # preview, write nothing
+okf-grid ingest corpora/example.yaml --batch-size 20  # real run
+okf-grid ingest corpora/example.yaml --no-reindex     # write files only
+okf-grid ingest corpora/example.yaml --json           # machine-readable report
+```
+
+A manifest looks like this (replace the placeholders with your own sources):
+
+```yaml
+version: 1
+project: example-corpus
+# subdir: editions                  # optional, relative to raw/<project>/
+source:
+  type: git_sparse                  # or: local_dir (path: ../my-corpus)
+  repo: https://example.com/texts.git
+  ref: v1                           # optional branch or tag
+  root_path: texts                  # optional subdirectory inside the repo
+items:                              # names or glob patterns of top-level entries
+  - "*"
+exclude:
+  - ".DS_Store"
+assembler:
+  type: merge_subdirs_to_md         # or: copy_as_is
+  file_pattern: text.txt
+  fallback_pattern: "*.txt"
+  ignore_files:
+    - "sources.txt"
+  metadata_file: "sources.txt"
+  sort: natural
+  heading_level: 2
+indexing:
+  mode: auto                        # auto | raw_fts | both | none
+  batch_size: 40
+```
+
+`ingest` never overwrites an existing file or a path already registered in
+`raw/manifest.json`; such files are reported as skipped. Run with `--dry-run`
+first to see how many entries match and how much text would be written.
+
 Other commands:
 
 - `okf-grid index-gen` — regenerate the root `wiki/index.md` from the pages on
