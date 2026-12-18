@@ -342,3 +342,53 @@ def test_wiki_search_mcp_passes_exclude_stale_and_exposes_stale_fields(
     )
     assert [item["rel_path"] for item in filtered["items"]] == ["demo/valid.md"]
     assert filtered["items"][0]["is_stale"] is False
+
+
+def test_mcp_wiki_get_page_exposes_raw_assets(tmp_path: Path) -> None:
+    vault = _make_vault(tmp_path)
+    figure = vault / "raw" / "demo" / "fig.png"
+    figure.parent.mkdir(parents=True, exist_ok=True)
+    figure.write_bytes(b"\x89PNG\r\n\x1a\n")
+    server = create_mcp_server(vault)
+
+    upserted = _call(
+        server,
+        "wiki_upsert_page",
+        {
+            "rel_path": "demo/visual-card.md",
+            "card_type": "concept",
+            "title": "Visual Card",
+            "status": "stable",
+            "sources": [{"id": "fig-01", "resource": "raw://demo/fig.png"}],
+            "body": (
+                "# Visual Card\n\n"
+                "A card with a [figure](raw://demo/fig.png) and a footnote.[^fig-01]\n\n"
+                "[^fig-01]: Embedded visual reference.\n"
+            ),
+        },
+    )
+    assert upserted["ok"] is True
+
+    page = _call(server, "wiki_get_page", {"rel_path": "demo/visual-card.md"})
+    assert page["found"] is True
+    assert page["raw_assets"] == [
+        {
+            "resource": "raw://demo/fig.png",
+            "rel_path": "demo/fig.png",
+            "local_path": str(figure.resolve()),
+            "kind": "image",
+            "exists": True,
+        }
+    ]
+    assert {
+        link["kind"]
+        for link in page["forward_links"]
+        if link["target"] == "raw:demo/fig.png"
+    } == {"source", "body_link"}
+
+    tool = next(
+        tool
+        for tool in asyncio.run(server.list_tools())
+        if tool.name == "wiki_get_page"
+    )
+    assert "raw_assets" in (tool.description or "")
