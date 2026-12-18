@@ -47,6 +47,37 @@ def _sync_env(tmp_path: Path, ttl: float = 0.0) -> tuple[Any, IndexStore, SyncSc
     return config, store, scheduler
 
 
+def test_fresh_scheduler_syncs_when_monotonic_uptime_is_below_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("okf_grid.sync.time.monotonic", lambda: 1.0)
+    config, _store, scheduler = _sync_env(tmp_path, ttl=60.0)
+    _write(
+        config.wiki_dir,
+        "proj/first.md",
+        "---\ntype: concept\ntitle: First\n---\n# First\n",
+    )
+
+    first = scheduler.ensure_synced(force=False)
+    assert first.indexed == 1
+
+    _write(
+        config.wiki_dir,
+        "proj/second.md",
+        "---\ntype: concept\ntitle: Second\n---\n# Second\n",
+    )
+    scheduler.invalidate_ttl()
+    second = scheduler.ensure_synced(force=False)
+    assert second.indexed == 1
+
+    def _unexpected_scan(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("TTL cache should skip scanning the wiki")
+
+    monkeypatch.setattr("okf_grid.sync.read_bundle_adapter", _unexpected_scan)
+    cached = scheduler.ensure_synced(force=False)
+    assert cached.indexed == 0
+
+
 def test_sync_skips_reserved_dotfiles_untyped_drafts_and_consumes_okf_scalars(
     tmp_path: Path,
 ) -> None:
