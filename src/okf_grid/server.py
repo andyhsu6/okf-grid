@@ -150,6 +150,8 @@ def create_mcp_server(
         """Fetch a single wiki page by page_id or rel_path, with links and SHA-256.
 
         When follow_superseded is True, follows deprecated superseded_by chains (max 5 hops).
+        On a hit, raw_assets provides resolved local paths and existence flags for visual
+        raw:// attachments (png/jpg/jpeg/webp/svg/gif) so they can be opened directly.
         """
         return runtime.searcher.get_page(
             page_id=page_id,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from pathlib import PurePosixPath
 from typing import Any
 
 from okf_grid.config import VaultConfig
@@ -20,6 +21,15 @@ _RRF_K = 60.0
 _PRIMARY_BOOST = 1.15
 _STALE_OR_DEPRECATED_FACTOR = 0.75
 _MAX_HOPS = 5
+
+RAW_VISUAL_ASSET_EXTENSIONS: tuple[str, ...] = (
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".svg",
+    ".gif",
+)
 
 
 def _json_list(raw: Any) -> list[Any]:
@@ -248,6 +258,54 @@ class HybridSearcher:
             "mode": "hybrid" if vec_used else "fts_only",
         }
 
+    def _resolve_raw_assets(
+        self, forward_links: list[dict[str, str]]
+    ) -> list[dict[str, Any]]:
+        """Resolve visual ``raw:`` links to safe local paths under ``raw_dir``."""
+
+        try:
+            raw_root = self.config.raw_dir.resolve()
+        except (OSError, ValueError, RuntimeError):
+            return []
+
+        raw_assets: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for link in forward_links:
+            target = link["target"]
+            if not target.startswith("raw:"):
+                continue
+            rel_posix = target.removeprefix("raw:")
+            if not rel_posix or rel_posix in seen:
+                continue
+            if PurePosixPath(rel_posix).suffix.lower() not in RAW_VISUAL_ASSET_EXTENSIONS:
+                continue
+            seen.add(rel_posix)
+            try:
+                candidate = (raw_root / rel_posix).resolve()
+            except (OSError, ValueError, RuntimeError):
+                # Python 3.12 raises RuntimeError for symlink loops.
+                continue
+            if not candidate.is_relative_to(raw_root):
+                continue
+            try:
+                # A symlink still present after resolve() is a loop or unusable link.
+                # is_symlink() may raise PermissionError on Python 3.12 for unreadable paths.
+                if candidate.is_symlink():
+                    continue
+                exists = candidate.is_file()
+            except OSError:
+                exists = False
+            raw_assets.append(
+                {
+                    "resource": f"raw://{rel_posix}",
+                    "rel_path": rel_posix,
+                    "local_path": str(candidate),
+                    "kind": "image",
+                    "exists": exists,
+                }
+            )
+        return raw_assets
+
     def get_page(
         self,
         page_id: str | None = None,
@@ -308,12 +366,14 @@ class HybridSearcher:
             forward_links, backlinks = self.store.get_links_for_page(
                 conn, current["id"], current["rel_path"]
             )
+            raw_assets = self._resolve_raw_assets(forward_links)
             return {
                 "found": True,
                 "page": current,
                 "sha256": current["sha256"],
                 "trust_tier": current["trust_tier"],
                 "forward_links": forward_links,
+                "raw_assets": raw_assets,
                 "backlinks": backlinks,
                 "superseded_chain": chain,
                 "superseded_cycle": superseded_cycle,

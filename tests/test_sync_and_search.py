@@ -16,7 +16,11 @@ from okf_grid.embeddings import NullEmbeddingAdapter
 from okf_grid.lock import VaultLock
 from okf_grid.okf_adapters import OKFv03Adapter
 from okf_grid.schema_registry import SchemaRegistry
-from okf_grid.search import HybridSearcher, is_stale_timestamp
+from okf_grid.search import (
+    RAW_VISUAL_ASSET_EXTENSIONS,
+    HybridSearcher,
+    is_stale_timestamp,
+)
 from okf_grid.store import IndexStore, PageRecord
 from okf_grid.sync import SyncReport, SyncScheduler
 from okf_grid.tokenizer import ThreadSafeTokenizer
@@ -506,6 +510,249 @@ def test_get_page_follows_superseded_by_with_cycle_and_hop_guard(tmp_path: Path)
     assert missing["found"] is False
     assert "error" in missing
     assert searcher.get_page(rel_path="proj/nope.md")["found"] is False
+
+
+def test_get_page_resolves_raw_assets_and_enforces_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert RAW_VISUAL_ASSET_EXTENSIONS == (
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".svg",
+        ".gif",
+    )
+    config = load_vault_config(tmp_path)
+    raw_demo = config.raw_dir / "demo"
+    raw_demo.mkdir(parents=True, exist_ok=True)
+    (raw_demo / "fig.png").write_bytes(b"png")
+    (raw_demo / "UPPER.PNG").write_bytes(b"png")
+    (raw_demo / "old.png").write_bytes(b"old")
+    (raw_demo / "new.png").write_bytes(b"new")
+    (raw_demo / "notes.md").write_text("notes\n", encoding="utf-8")
+    (raw_demo / "folder.png").mkdir()
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"outside")
+    (raw_demo / "escape.png").symlink_to(outside)
+    (raw_demo / "loop.png").symlink_to("loop.png")
+    (raw_demo / "dangling.png").symlink_to("nowhere.png")
+    (raw_demo / "permission.png").write_bytes(b"permission")
+
+    store = IndexStore(tmp_path / "index.db", enable_vectors=False)
+    store.init_schema("null", 0, "")
+    conn = store.connect()
+    try:
+        _add_page(
+            store,
+            conn,
+            "assets",
+            "proj/assets.md",
+            "stable",
+            links=[
+                ("raw:demo/fig.png", "source"),
+                ("raw:demo/fig.png", "body_link"),
+                ("raw:demo/UPPER.PNG", "body_link"),
+                ("raw:demo/notes.md", "source"),
+                ("raw:demo/missing.png", "source"),
+                ("raw:demo/folder.png", "source"),
+                ("raw:demo/escape.png", "source"),
+                ("raw:demo/loop.png", "source"),
+                ("raw:../outside.png", "source"),
+                ("raw:/okf-grid-outside.png", "source"),
+                ("raw:demo/dangling.png", "source"),
+            ],
+        )
+        _add_page(
+            store,
+            conn,
+            "text-only",
+            "proj/text-only.md",
+            "stable",
+            links=[("raw:demo/notes.md", "source")],
+        )
+        _add_page(
+            store,
+            conn,
+            "old",
+            "proj/old.md",
+            "deprecated",
+            "new.md",
+            links=[
+                ("wiki:proj/new.md", "superseded_by"),
+                ("raw:demo/old.png", "source"),
+            ],
+        )
+        _add_page(
+            store,
+            conn,
+            "new",
+            "proj/new.md",
+            "stable",
+            links=[("raw:demo/new.png", "source")],
+        )
+        _add_page(
+            store,
+            conn,
+            "permission",
+            "proj/permission.md",
+            "stable",
+            links=[("raw:demo/permission.png", "source")],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    searcher = HybridSearcher(
+        config, store, _StubSync(), ThreadSafeTokenizer(), NullEmbeddingAdapter()
+    )
+
+    page = searcher.get_page(rel_path="proj/assets.md")
+    assert page["found"] is True
+    assert page["forward_links"] == [
+        {"target": "raw:demo/fig.png", "kind": "source"},
+        {"target": "raw:demo/fig.png", "kind": "body_link"},
+        {"target": "raw:demo/UPPER.PNG", "kind": "body_link"},
+        {"target": "raw:demo/notes.md", "kind": "source"},
+        {"target": "raw:demo/missing.png", "kind": "source"},
+        {"target": "raw:demo/folder.png", "kind": "source"},
+        {"target": "raw:demo/escape.png", "kind": "source"},
+        {"target": "raw:demo/loop.png", "kind": "source"},
+        {"target": "raw:../outside.png", "kind": "source"},
+        {"target": "raw:/okf-grid-outside.png", "kind": "source"},
+        {"target": "raw:demo/dangling.png", "kind": "source"},
+    ]
+    assert page["raw_assets"] == [
+        {
+            "resource": "raw://demo/fig.png",
+            "rel_path": "demo/fig.png",
+            "local_path": str((raw_demo / "fig.png").resolve()),
+            "kind": "image",
+            "exists": True,
+        },
+        {
+            "resource": "raw://demo/UPPER.PNG",
+            "rel_path": "demo/UPPER.PNG",
+            "local_path": str((raw_demo / "UPPER.PNG").resolve()),
+            "kind": "image",
+            "exists": True,
+        },
+        {
+            "resource": "raw://demo/missing.png",
+            "rel_path": "demo/missing.png",
+            "local_path": str((raw_demo / "missing.png").resolve()),
+            "kind": "image",
+            "exists": False,
+        },
+        {
+            "resource": "raw://demo/folder.png",
+            "rel_path": "demo/folder.png",
+            "local_path": str((raw_demo / "folder.png").resolve()),
+            "kind": "image",
+            "exists": False,
+        },
+        {
+            "resource": "raw://demo/dangling.png",
+            "rel_path": "demo/dangling.png",
+            "local_path": str((raw_demo / "nowhere.png").resolve()),
+            "kind": "image",
+            "exists": False,
+        },
+    ]
+    assert str(outside.resolve()) not in json.dumps(page)
+
+    text_only = searcher.get_page(rel_path="proj/text-only.md")
+    assert text_only["raw_assets"] == []
+
+    unfollowed = searcher.get_page(rel_path="proj/old.md", follow_superseded=False)
+    assert unfollowed["page"]["id"] == "old"
+    assert [asset["rel_path"] for asset in unfollowed["raw_assets"]] == ["demo/old.png"]
+    followed = searcher.get_page(rel_path="proj/old.md")
+    assert followed["page"]["id"] == "new"
+    assert followed["superseded_chain"] == ["proj/old.md", "proj/new.md"]
+    assert [asset["rel_path"] for asset in followed["raw_assets"]] == ["demo/new.png"]
+
+    assert "raw_assets" not in searcher.get_page()
+    missing_page = searcher.get_page(rel_path="proj/nope.md")
+    assert missing_page["found"] is False
+    assert "raw_assets" not in missing_page
+
+    # Python 3.12 raises RuntimeError (not OSError) from Path.resolve() on a symlink loop.
+    real_resolve = Path.resolve
+
+    def _raise_on_loop(self: Path, strict: bool = False) -> Path:
+        if self.name == "loop.png":
+            raise RuntimeError("Symlink loop")
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", _raise_on_loop)
+    assert searcher.get_page(rel_path="proj/assets.md")["raw_assets"] == page["raw_assets"]
+
+    permission_page = searcher.get_page(rel_path="proj/permission.md")
+    assert permission_page["raw_assets"] == [
+        {
+            "resource": "raw://demo/permission.png",
+            "rel_path": "demo/permission.png",
+            "local_path": str((raw_demo / "permission.png").resolve()),
+            "kind": "image",
+            "exists": True,
+        }
+    ]
+
+    # Python 3.12 Path.is_symlink() raises PermissionError on unreadable paths.
+    real_is_symlink = Path.is_symlink
+
+    def _raise_permission_denied(self: Path) -> bool:
+        if self.name == "permission.png":
+            raise PermissionError("Permission denied")
+        return real_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", _raise_permission_denied)
+    permission_page = searcher.get_page(rel_path="proj/permission.md")
+    assert permission_page["raw_assets"] == [
+        {
+            "resource": "raw://demo/permission.png",
+            "rel_path": "demo/permission.png",
+            "local_path": str((raw_demo / "permission.png").resolve()),
+            "kind": "image",
+            "exists": False,
+        }
+    ]
+
+    no_raw_config = load_vault_config(tmp_path / "no-raw-vault")
+    no_raw_store = IndexStore(no_raw_config.db_path, enable_vectors=False)
+    no_raw_store.init_schema("null", 0, "")
+    no_raw_conn = no_raw_store.connect()
+    try:
+        _add_page(
+            no_raw_store,
+            no_raw_conn,
+            "ghost",
+            "proj/ghost.md",
+            "stable",
+            links=[("raw:demo/ghost.png", "source")],
+        )
+        no_raw_conn.commit()
+    finally:
+        no_raw_conn.close()
+    assert not no_raw_config.raw_dir.exists()
+    no_raw_searcher = HybridSearcher(
+        no_raw_config,
+        no_raw_store,
+        _StubSync(),
+        ThreadSafeTokenizer(),
+        NullEmbeddingAdapter(),
+    )
+    ghost = no_raw_searcher.get_page(rel_path="proj/ghost.md")
+    assert ghost["raw_assets"] == [
+        {
+            "resource": "raw://demo/ghost.png",
+            "rel_path": "demo/ghost.png",
+            "local_path": str((no_raw_config.raw_dir / "demo" / "ghost.png").resolve()),
+            "kind": "image",
+            "exists": False,
+        }
+    ]
 
 
 def test_sync_repopulates_pages_vec_after_vec0_rebuild(tmp_path: Path) -> None:
