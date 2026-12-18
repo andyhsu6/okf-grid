@@ -23,6 +23,10 @@ from okf_grid.store import IndexStore, PageRecord
 from okf_grid.tokenizer import ThreadSafeTokenizer
 from okf_grid.yaml_io import YAMLFormatError, read_markdown
 
+# Monotonic clocks start at boot; a freshly booted host can have an uptime
+# below sync_ttl_sec, so 0.0 cannot mean "never synced".
+_NEVER_SYNCED_MONOTONIC = float("-inf")
+
 
 @dataclass
 class SyncReport:
@@ -74,13 +78,13 @@ class SyncScheduler:
         self.registry = registry
         self.tokenizer = tokenizer
         self.embeddings = embeddings
-        self._last_sync_monotonic: float = 0.0
+        self._last_sync_monotonic: float = _NEVER_SYNCED_MONOTONIC
         self._hydrated_aliases_version: str | None = None
 
     def invalidate_ttl(self) -> None:
         """Force the next :meth:`ensure_synced` call to re-scan the vault."""
 
-        self._last_sync_monotonic = 0.0
+        self._last_sync_monotonic = _NEVER_SYNCED_MONOTONIC
 
     def _dirty_snapshot(self) -> tuple[int, int] | None:
         """Return ``(st_mtime_ns, st_ino)`` for the dirty marker, or ``None``."""
@@ -548,7 +552,7 @@ class SyncScheduler:
                 conn.commit()
                 self._hydrate_tokenizer_if_needed(conn)
                 if vanished_paths - confirmed_vanished:
-                    self._last_sync_monotonic = 0.0
+                    self._last_sync_monotonic = _NEVER_SYNCED_MONOTONIC
                 else:
                     self._last_sync_monotonic = time.monotonic()
 

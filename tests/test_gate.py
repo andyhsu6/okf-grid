@@ -15,7 +15,7 @@ from okf_grid.lock import VaultLock
 from okf_grid.okf_adapters import format_utc_timestamp, parse_utc_timestamp
 from okf_grid.schema_registry import SchemaRegistry
 from okf_grid.store import IndexStore
-from okf_grid.sync import SyncScheduler
+from okf_grid.sync import _NEVER_SYNCED_MONOTONIC, SyncScheduler
 from okf_grid.tokenizer import ThreadSafeTokenizer
 from okf_grid.yaml_io import file_sha256, read_markdown
 
@@ -568,7 +568,7 @@ def test_sqlite_failure_keeps_markdown_touches_dirty_and_returns_index_dirty(
     assert "# Fail" in path.read_text(encoding="utf-8")
     assert "demo-game/notes/fail.md" in (config.wiki_dir / "log.md").read_text(encoding="utf-8")
     assert config.dirty_marker_path.exists()
-    assert sync._last_sync_monotonic == 0.0
+    assert sync._last_sync_monotonic == _NEVER_SYNCED_MONOTONIC
 
     conn = store.connect()
     try:
@@ -621,7 +621,7 @@ def test_begin_immediate_rolls_back_when_aliases_version_fails(
     assert path.is_file()
     assert "# Atomic" in path.read_text(encoding="utf-8")
     assert config.dirty_marker_path.exists()
-    assert sync._last_sync_monotonic == 0.0
+    assert sync._last_sync_monotonic == _NEVER_SYNCED_MONOTONIC
     # BEGIN IMMEDIATE guarantees the partially written index is fully rolled back.
     assert _page_count(store, rel) == 0
     assert _aliases_version(store) == 0
