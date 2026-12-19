@@ -175,6 +175,8 @@ okf-grid sign "{{file_path:relative}}" --kb "{{vault_path}}"
 
 在 Obsidian 当前打开的笔记上按下快捷键即可写入一条 `human:` 人工签核记录。将该模板合并到知识库 `.obsidian/plugins/obsidian-shellcommands/data.json` 并在 Obsidian 设置中绑定快捷键即可使用。
 
+如需在不修改 `wiki/` 正文、不写入越界图片链接的前提下预览 frontmatter `sources` 中挂载的 `raw://` 图片附件，可将可选零构建伴生插件 [`integrations/obsidian/okf-raw-assets/`](integrations/obsidian/okf-raw-assets/) 复制到知识库 `.obsidian/plugins/` 目录并在 Obsidian 第三方插件中启用 **OKF Raw Assets Preview**（需以包含 `wiki/` 与 `raw/` 的知识库根目录打开）。
+
 ## 公开示例库
 
 [`examples/demo-bundle/`](examples/demo-bundle) 提供了一个完全虚构、脱敏的 OKF v0.3 示例知识库，可直接用以下命令做严格校验：
