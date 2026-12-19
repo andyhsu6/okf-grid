@@ -200,6 +200,12 @@ that page. Merge the command into your vault's
 `.obsidian/plugins/obsidian-shellcommands/data.json` and assign the hotkey in
 Obsidian settings.
 
+To preview `raw://` image attachments declared in frontmatter `sources` without
+adding out-of-bundle links inside `wiki/`, copy the optional zero-build plugin
+at [`integrations/obsidian/okf-raw-assets/`](integrations/obsidian/okf-raw-assets/)
+into your vault's `.obsidian/plugins/` directory and enable **OKF Raw Assets
+Preview** (requires opening the vault root containing `wiki/` and `raw/`).
+
 ## Demo bundle
 
 A fully fictional, desensitized example lives in

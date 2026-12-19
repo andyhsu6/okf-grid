@@ -1,0 +1,9 @@
+{
+  "id": "okf-raw-assets",
+  "name": "OKF Raw Assets Preview",
+  "version": "1.0.0",
+  "minAppVersion": "1.4.0",
+  "description": "Preview raw:// image references declared in OKF v0.3 frontmatter sources without modifying wiki/ Markdown bodies.",
+  "author": "okf-grid contributors",
+  "isDesktopOnly": false
+}
